@@ -1088,6 +1088,8 @@ class LanSyncManager internal constructor(
 
         // Must be called while holding journalLock right after delegate.snapshot().
         fun captureDiskAtSnapshotLocked() {
+            // Only track inbound Room mutations occurring strictly after this snapshot().
+            inboundAppliedRoomRowFp.clear()
             if (journalVersion == baseVersion) {
                 observedAtLastSnapshot = HashMap(baseObserved)
                 changesAtLastSnapshot = HashMap(baseChanges)
@@ -1181,24 +1183,30 @@ class LanSyncManager internal constructor(
             val mergedChanges = LinkedHashMap(disk.changes)
             var mergedSeq = maxOf(disk.latestSeq, state.latestSeq)
             var mergedClock = maxOf(disk.clock, state.clock)
+            val droppedIds = HashSet<String>()
+            val outChangeWonIds = HashSet<String>()
 
             for ((id, outChange) in state.changes.entries.sortedBy { it.value.seq }) {
                 val diskChange = mergedChanges[id]
                 if (isRedundantLocalReobservation(id, outChange, disk)) {
+                    droppedIds.add(id)
                     continue
                 }
                 if (diskChange == null) {
                     if (baseChanges[id] == outChange) {
                         // Entry existed before outbound started and was pruned on disk concurrently.
+                        droppedIds.add(id)
                         continue
                     }
                     mergedSeq += 1L
                     mergedChanges[id] = LanSyncJournal.StoredChange(mergedSeq, outChange.entry, outChange.originNodeId)
                     mergedClock = maxOf(mergedClock, outChange.entry.revision)
+                    outChangeWonIds.add(id)
                 } else if (LanHistoryEntry.compare(outChange.entry, diskChange.entry) > 0) {
                     mergedSeq += 1L
                     mergedChanges[id] = LanSyncJournal.StoredChange(mergedSeq, outChange.entry, outChange.originNodeId)
                     mergedClock = maxOf(mergedClock, outChange.entry.revision)
+                    outChangeWonIds.add(id)
                 }
             }
 
@@ -1207,10 +1215,11 @@ class LanSyncManager internal constructor(
             allObservedIds.addAll(baseObserved.keys)
             allObservedIds.addAll(state.observed.keys)
             for (id in allObservedIds) {
+                if (id in droppedIds) continue
                 val baseFp = baseObserved[id]
                 val diskFp = disk.observed[id]
                 val outFp = state.observed[id]
-                if (diskFp == baseFp && outFp != baseFp) {
+                if ((id in outChangeWonIds && outFp != baseFp) || (diskFp == baseFp && outFp != baseFp)) {
                     if (outFp == null) mergedObserved.remove(id) else mergedObserved[id] = outFp
                 }
             }

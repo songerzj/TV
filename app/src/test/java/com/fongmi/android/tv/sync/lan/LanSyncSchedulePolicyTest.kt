@@ -1326,6 +1326,180 @@ class LanSyncSchedulePolicyTest {
     }
 
     @Test
+    fun abaTwoInboundPushesPreserveRestoredObservedWithoutFakeLocalEdit() {
+        val now = AtomicLong(1_450_000L)
+        // Case A1: fp1 -> tombstone -> restore fp1
+        val initialA1 = sampleEntry("site@@@aba-tomb", rev = 1000L, position = 100_000L, device = "node-seed")
+        val tombA1 = initialA1.tombstone(2000L, "node-phone")
+        val restoredA1 = initialA1.changed(3000L, "node-phone")
+        assertEquals(initialA1.fingerprint(), restoredA1.fingerprint())
+
+        // Case A2: fp1 -> fp2 -> restore fp1
+        val initialA2 = sampleEntry("site@@@aba-val", rev = 1000L, position = 100_000L, device = "node-seed")
+        val midA2 = sampleEntry("site@@@aba-val", rev = 2000L, position = 200_000L, device = "node-phone")
+        val restoredA2 = initialA2.changed(3000L, "node-phone")
+        assertEquals(initialA2.fingerprint(), restoredA2.fingerprint())
+
+        val baseStore = InMemoryLocalStore()
+        val journal = InMemoryJournalStore()
+        val manager = createManager(
+            options = LanSyncSettings.Options(enabled = true, relayUrl = "", token = testToken),
+            nodeId = "node-tv",
+            localStore = baseStore,
+            journal = journal,
+            clock = { now.get() }
+        )
+        val handler = manager.asServerHandler()
+
+        // Seed both entries via inbound push so baseObserved[K1]=fp1 and baseObserved[K2]=fp1.
+        assertEquals(
+            2,
+            handler.receivePush(
+                LanSyncProtocol.PushRequest(LanSyncProtocol.PROTOCOL, "node-seed", listOf(initialA1, initialA2))
+            ).accepted
+        )
+
+        manager.runWithOutboundSessionForTest(journal, baseStore, "node-tv") { sessionJournal, sessionStore ->
+            val state = sessionJournal.read()
+
+            // Inbound #1: tombstone K1 and update K2 to fp2.
+            assertEquals(
+                2,
+                handler.receivePush(
+                    LanSyncProtocol.PushRequest(LanSyncProtocol.PROTOCOL, "node-phone", listOf(tombA1, midA2))
+                ).accepted
+            )
+
+            // Outbound takes snapshot seeing K1 absent and K2 == fp2.
+            val before = sessionStore.snapshot()
+            assertNull(before.entries[initialA1.id()])
+            assertEquals(midA2.fingerprint(), before.entries[initialA2.id()]!!.fingerprint())
+
+            // Inbound #2: restore both K1 and K2 back to fp1 (rev=3000), creating an ABA on observed!
+            assertEquals(
+                2,
+                handler.receivePush(
+                    LanSyncProtocol.PushRequest(LanSyncProtocol.PROTOCOL, "node-phone", listOf(restoredA1, restoredA2))
+                ).accepted
+            )
+
+            // Outbound observes stale snapshot against baseState and writes.
+            assertEquals(2, state.observeLocal(before.entries, "node-tv", now.get()))
+            sessionJournal.write(state)
+        }
+
+        val after = journal.read()
+        val seqAfterMerge = after.latestSeq
+        assertEquals(restoredA1.fingerprint(), after.observed[initialA1.id()])
+        assertEquals(restoredA2.fingerprint(), after.observed[initialA2.id()])
+        assertEquals("node-phone", after.changes[initialA1.id()]!!.originNodeId)
+        assertEquals(3000L, after.changes[initialA1.id()]!!.entry.revision)
+        assertEquals("node-phone", after.changes[initialA2.id()]!!.originNodeId)
+        assertEquals(3000L, after.changes[initialA2.id()]!!.entry.revision)
+
+        // Subsequent info() / observeLocal() must NOT synthesize a fake local edit or bump latestSeq!
+        val info = handler.info()
+        assertEquals(seqAfterMerge, info.latestSeq)
+        assertEquals("node-phone", journal.read().changes[initialA1.id()]!!.originNodeId)
+        assertEquals("node-phone", journal.read().changes[initialA2.id()]!!.originNodeId)
+    }
+
+    @Test
+    fun localEditBeatingConcurrentInboundPushUpdatesObservedWithoutDuplicateRevision() {
+        val now = AtomicLong(1_460_000L)
+        val inboundOlder = sampleEntry("site@@@local-beats-in", rev = 2000L, position = 200_000L, device = "node-phone")
+        val localNewer = sampleEntry("site@@@local-beats-in", rev = 3000L, position = 300_000L, device = "")
+        val baseStore = InMemoryLocalStore()
+        val journal = InMemoryJournalStore()
+        val manager = createManager(
+            options = LanSyncSettings.Options(enabled = true, relayUrl = "", token = testToken),
+            nodeId = "node-tv",
+            localStore = baseStore,
+            journal = journal,
+            clock = { now.get() }
+        )
+        val handler = manager.asServerHandler()
+
+        manager.runWithOutboundSessionForTest(journal, baseStore, "node-tv") { sessionJournal, sessionStore ->
+            val state = sessionJournal.read()
+
+            // Inbound writes pos=200_000 (diskFp = fp(200_000)) between read() (baseFp = null) and snapshot().
+            assertEquals(
+                1,
+                handler.receivePush(
+                    LanSyncProtocol.PushRequest(LanSyncProtocol.PROTOCOL, "node-phone", listOf(inboundOlder))
+                ).accepted
+            )
+
+            // Local edit advances Room to pos=300_000 before snapshot().
+            baseStore.put(localNewer)
+            val before = sessionStore.snapshot()
+            assertEquals(1, state.observeLocal(before.entries, "node-tv", now.get()))
+            sessionJournal.write(state)
+        }
+
+        val after = journal.read()
+        val seqAfterMerge = after.latestSeq
+        assertEquals(300_000L, after.changes[localNewer.id()]!!.entry.value.get("position").asLong)
+        assertEquals("node-tv", after.changes[localNewer.id()]!!.originNodeId)
+        assertEquals(localNewer.fingerprint(), after.observed[localNewer.id()])
+
+        // Subsequent observation must see observed == Room and create 0 duplicate local revisions.
+        val info = handler.info()
+        assertEquals(seqAfterMerge, info.latestSeq)
+    }
+
+    @Test
+    fun preSnapshotInboundRoomRowFingerprintIsClearedSoNewerPulledWinnerAppliesToRoom() {
+        val now = AtomicLong(1_470_000L)
+        val inboundPreSnap = sampleEntry("site@@@pre-snap-fp", rev = 2000L, position = 200_000L, device = "node-phone")
+        val localPreSnap = sampleEntry("site@@@pre-snap-fp", rev = 3000L, position = 300_000L, device = "")
+        val remoteNewer = sampleEntry("site@@@pre-snap-fp", rev = 5000L, position = 500_000L, device = "node-bedroom")
+        val baseStore = InMemoryLocalStore()
+        val journal = InMemoryJournalStore()
+        val manager = createManager(
+            options = LanSyncSettings.Options(enabled = true, relayUrl = "", token = testToken),
+            nodeId = "node-tv",
+            localStore = baseStore,
+            journal = journal,
+            clock = { now.get() }
+        )
+        val handler = manager.asServerHandler()
+
+        manager.runWithOutboundSessionForTest(journal, baseStore, "node-tv") { sessionJournal, sessionStore ->
+            val state = sessionJournal.read()
+
+            // Inbound push writes pos=200_000 (recording pre-snapshot inbound rowFp R200) between read() and snapshot().
+            assertEquals(
+                1,
+                handler.receivePush(
+                    LanSyncProtocol.PushRequest(LanSyncProtocol.PROTOCOL, "node-phone", listOf(inboundPreSnap))
+                ).accepted
+            )
+
+            // Local player advances Room to pos=300_000 (rowFp R300) BEFORE snapshot().
+            baseStore.put(localPreSnap)
+            val before = sessionStore.snapshot()
+            assertEquals(localPreSnap.fingerprint(), before.fingerprints[localPreSnap.id()])
+            assertEquals(1, state.observeLocal(before.entries, "node-tv", now.get()))
+            sessionJournal.write(state)
+
+            // Now outbound pulls strictly newer pos=500_000 (rev=5000) and applies against before (R300).
+            val applied = sessionStore.apply(listOf(remoteNewer), before)
+            assertEquals(1, applied.updated)
+            assertEquals(0, applied.skipped)
+            assertTrue(remoteNewer.id() in applied.settled)
+        }
+
+        // Room and journal MUST both hold pos=500_000 rather than permanently skipping it!
+        assertEquals(500_000L, baseStore.snapshot().entries[remoteNewer.id()]!!.value.get("position").asLong)
+        val after = journal.read()
+        assertEquals(5000L, after.changes[remoteNewer.id()]!!.entry.revision)
+        assertEquals(500_000L, after.changes[remoteNewer.id()]!!.entry.value.get("position").asLong)
+        assertEquals(remoteNewer.fingerprint(), after.observed[remoteNewer.id()])
+    }
+
+    @Test
     fun manualSyncNowBypassesFreshEmptyDiscoveryCacheAndPhase2ScanUsesNewlyFoundRelay() {
         val now = AtomicLong(1_500_000L)
         val relayUrl = "http://192.168.1.40:9979"
