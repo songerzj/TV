@@ -28,8 +28,14 @@ import java.lang.reflect.Proxy
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.InetAddress
+import java.net.Proxy as NetProxy
+import java.net.ProxySelector
+import java.net.SocketAddress
+import java.net.SocketTimeoutException
+import java.net.URI
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 
 class LanSyncTransportAndProcessTest {
 
@@ -664,6 +670,198 @@ class LanSyncTransportAndProcessTest {
         } finally {
             server.stop()
         }
+    }
+
+    @Test
+    fun transportBypassesDefaultProxySelector() {
+        val server = MockWebServer()
+        server.start(InetAddress.getByName("127.0.0.1"), 0)
+        val previousSelector = ProxySelector.getDefault()
+        val selectCalls = AtomicInteger(0)
+        val blockingSelector = object : ProxySelector() {
+            override fun select(uri: URI?): MutableList<NetProxy> {
+                selectCalls.incrementAndGet()
+                throw AssertionError("LanSyncTransport must not consult default ProxySelector for $uri")
+            }
+
+            override fun connectFailed(uri: URI?, sa: SocketAddress?, ioe: IOException?) {
+                throw AssertionError("Unexpected proxy connectFailed for $uri")
+            }
+        }
+        try {
+            ProxySelector.setDefault(blockingSelector)
+            val expectedInfo = LanSyncProtocol.NodeInfo(
+                protocol = LanSyncProtocol.PROTOCOL,
+                nodeId = "node-direct",
+                role = LanSyncCoordinator.ROLE_RELAY,
+                name = "Direct-Relay",
+                deviceType = "relay",
+                epoch = "ep-1",
+                latestSeq = 0L,
+                authRequired = true,
+                groupHash = testGroupHash
+            )
+            server.enqueue(MockResponse().setResponseCode(200).setBody(expectedInfo.encode()))
+
+            val info = LanSyncTransport().info("http://127.0.0.1:${server.port}")
+            assertEquals("node-direct", info.nodeId)
+            assertEquals("Direct-Relay", info.name)
+            assertEquals(0, selectCalls.get())
+            assertEquals(1, server.requestCount)
+        } finally {
+            ProxySelector.setDefault(previousSelector)
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun discoveryResponderCleansUpAndRecoversAfterFatalSocketErrors() {
+        val bindAttempts = AtomicInteger(0)
+        val faultySocket = object : DatagramSocket(0, InetAddress.getByName("127.0.0.1")) {
+            override fun receive(p: DatagramPacket?) {
+                throw IOException("Simulated fatal UDP receive error")
+            }
+        }
+        val responder = LanSyncDiscovery.Responder(
+            port = 0,
+            provider = {
+                LanSyncProtocol.DiscoveryPacket.announce(
+                    nodeId = "node-recover",
+                    role = LanSyncCoordinator.ROLE_PEER,
+                    name = "Recovered-TV",
+                    deviceType = "tv",
+                    httpPort = 9978,
+                    authRequired = true,
+                    groupHash = testGroupHash
+                )
+            },
+            socketBinder = { requestedPort ->
+                if (bindAttempts.incrementAndGet() == 1) {
+                    faultySocket
+                } else {
+                    LanSyncDiscovery.defaultBindSocket(requestedPort)
+                }
+            }
+        )
+        try {
+            assertTrue(responder.start())
+            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2)
+            while ((responder.isRunning() || !faultySocket.isClosed) && System.nanoTime() < deadline) {
+                Thread.sleep(10)
+            }
+            assertTrue("Faulty socket must be closed on fatal serveLoop exit", faultySocket.isClosed)
+            assertFalse("isRunning() must reset after fatal exit", responder.isRunning())
+            assertEquals(0, responder.boundPort())
+
+            // Must cleanly recover on subsequent start()
+            assertTrue(responder.start())
+            assertTrue(responder.isRunning())
+            assertTrue(responder.boundPort() > 0)
+
+            val ann = LanSyncDiscovery.probeUnicast(
+                "127.0.0.1",
+                responder.boundPort(),
+                "node-phone",
+                testGroupHash,
+                1500L
+            )
+            assertNotNull(ann)
+            assertEquals("Recovered-TV", ann!!.name)
+        } finally {
+            responder.stop()
+            if (!faultySocket.isClosed) faultySocket.close()
+        }
+    }
+
+    @Test
+    fun discoveryResponderSupportsRapidStopStartRebindOnFixedPort() {
+        val fixedPort = DatagramSocket(0).use { it.localPort }
+        val responder = LanSyncDiscovery.Responder(fixedPort) {
+            LanSyncProtocol.DiscoveryPacket.announce(
+                nodeId = "node-fixed",
+                role = LanSyncCoordinator.ROLE_PEER,
+                name = "Fixed-TV",
+                deviceType = "tv",
+                httpPort = 9978,
+                authRequired = true,
+                groupHash = testGroupHash
+            )
+        }
+        try {
+            for (cycle in 1..20) {
+                assertTrue("Expected start() to succeed on cycle $cycle", responder.start())
+                assertTrue(responder.isRunning())
+                assertEquals(fixedPort, responder.boundPort())
+                responder.stop()
+                assertFalse(responder.isRunning())
+                assertEquals(0, responder.boundPort())
+            }
+            assertTrue(responder.start())
+            assertEquals(fixedPort, responder.boundPort())
+            val ann = LanSyncDiscovery.probeUnicast(
+                "127.0.0.1",
+                fixedPort,
+                "node-phone",
+                testGroupHash,
+                1500L
+            )
+            assertNotNull(ann)
+            assertEquals("Fixed-TV", ann!!.name)
+        } finally {
+            responder.stop()
+        }
+    }
+
+    @Test
+    fun discoveryScanTargetsSkipsNonLocalTargetsAndAllowsLoopbackAndLimitedBroadcast() {
+        assertTrue(LanSyncDiscovery.isAllowedScanTarget(InetAddress.getByName("127.0.0.1")))
+        assertTrue(LanSyncDiscovery.isAllowedScanTarget(InetAddress.getByName("192.168.1.255")))
+        assertTrue(LanSyncDiscovery.isAllowedScanTarget(InetAddress.getByName("10.0.0.255")))
+        assertTrue(LanSyncDiscovery.isAllowedScanTarget(InetAddress.getByName("255.255.255.255")))
+        assertFalse(LanSyncDiscovery.isAllowedScanTarget(InetAddress.getByName("8.8.8.8")))
+        assertFalse(LanSyncDiscovery.isAllowedScanTarget(InetAddress.getByName("0.0.0.0")))
+        assertFalse(LanSyncDiscovery.isAllowedScanTarget(InetAddress.getByName("1.1.1.255")))
+
+        // Only non-local targets -> returns immediately without opening a socket.
+        val blockedResult = LanSyncDiscovery.scanTargets(
+            targets = listOf(
+                InetAddress.getByName("8.8.8.8"),
+                InetAddress.getByName("0.0.0.0")
+            ),
+            selfNodeId = "node-self",
+            groupHash = testGroupHash,
+            timeoutMs = 500L,
+            port = LanSyncProtocol.DEFAULT_DISCOVERY_PORT,
+            socketFactory = { throw AssertionError("Socket must not be opened for non-local targets") }
+        )
+        assertTrue(blockedResult.isEmpty())
+
+        // Mixed targets -> sends only to 127.0.0.1 and 255.255.255.255, skipping 8.8.8.8 and 0.0.0.0.
+        val sentHosts = ArrayList<String>()
+        LanSyncDiscovery.scanTargets(
+            targets = listOf(
+                InetAddress.getByName("8.8.8.8"),
+                InetAddress.getByName("0.0.0.0"),
+                InetAddress.getByName("127.0.0.1"),
+                InetAddress.getByName("255.255.255.255")
+            ),
+            selfNodeId = "node-self",
+            groupHash = testGroupHash,
+            timeoutMs = 30L,
+            port = LanSyncProtocol.DEFAULT_DISCOVERY_PORT,
+            socketFactory = {
+                object : DatagramSocket(0, InetAddress.getByName("127.0.0.1")) {
+                    override fun send(p: DatagramPacket) {
+                        sentHosts.add(p.address.hostAddress ?: "")
+                    }
+
+                    override fun receive(p: DatagramPacket) {
+                        throw SocketTimeoutException("done")
+                    }
+                }
+            }
+        )
+        assertEquals(listOf("127.0.0.1", "255.255.255.255"), sentHosts)
     }
 
     private class InMemoryHandler(

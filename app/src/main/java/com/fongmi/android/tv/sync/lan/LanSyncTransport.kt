@@ -10,17 +10,22 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.io.InputStream
+import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.Proxy
+import java.net.Socket
 import java.nio.ByteBuffer
 import java.nio.charset.CharacterCodingException
 import java.nio.charset.CodingErrorAction
 import java.nio.charset.StandardCharsets
 import java.util.concurrent.TimeUnit
+import javax.net.SocketFactory
 
 /**
  * Bounded LAN-only HTTP transport for incremental playback history sync.
  *
  * Validates every target URL against [LanSyncSettings.normalizeRelayUrl] before dialing,
- * disables HTTP/HTTPS redirects, and bounds all response reads in memory.
+ * disables HTTP/HTTPS redirects and system proxies, and bounds all response reads in memory.
  */
 class LanSyncTransport @JvmOverloads constructor(
     connectTimeoutMs: Long = DEFAULT_CONNECT_TIMEOUT_MS,
@@ -28,6 +33,8 @@ class LanSyncTransport @JvmOverloads constructor(
 ) : LanSyncCoordinator.RemoteClient {
 
     private val client: OkHttpClient = OkHttpClient.Builder()
+        .proxy(Proxy.NO_PROXY)
+        .socketFactory(DirectSocketFactory)
         .connectTimeout(connectTimeoutMs.coerceAtLeast(1L), TimeUnit.MILLISECONDS)
         .readTimeout(readTimeoutMs.coerceAtLeast(1L), TimeUnit.MILLISECONDS)
         .writeTimeout(readTimeoutMs.coerceAtLeast(1L), TimeUnit.MILLISECONDS)
@@ -239,6 +246,37 @@ class LanSyncTransport @JvmOverloads constructor(
     private fun checkNotCanceled() {
         if (canceled || Thread.currentThread().isInterrupted) {
             throw LanSyncCoordinator.Failure(LanSyncCoordinator.CODE_SYNC_CANCELED)
+        }
+    }
+
+    private object DirectSocketFactory : SocketFactory() {
+        override fun createSocket(): Socket = Socket(Proxy.NO_PROXY)
+
+        override fun createSocket(host: String, port: Int): Socket =
+            connect(InetSocketAddress(host, port))
+
+        override fun createSocket(host: String, port: Int, localHost: InetAddress, localPort: Int): Socket =
+            connect(InetSocketAddress(host, port), InetSocketAddress(localHost, localPort))
+
+        override fun createSocket(host: InetAddress, port: Int): Socket =
+            connect(InetSocketAddress(host, port))
+
+        override fun createSocket(address: InetAddress, port: Int, localAddress: InetAddress, localPort: Int): Socket =
+            connect(InetSocketAddress(address, port), InetSocketAddress(localAddress, localPort))
+
+        private fun connect(remote: InetSocketAddress, local: InetSocketAddress? = null): Socket {
+            val socket = Socket(Proxy.NO_PROXY)
+            try {
+                if (local != null) socket.bind(local)
+                socket.connect(remote)
+                return socket
+            } catch (e: IOException) {
+                try {
+                    socket.close()
+                } catch (_: IOException) {
+                }
+                throw e
+            }
         }
     }
 

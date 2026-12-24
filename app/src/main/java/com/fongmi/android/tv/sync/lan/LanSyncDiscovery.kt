@@ -31,6 +31,7 @@ object LanSyncDiscovery {
     private const val RESPONDER_SO_TIMEOUT_MS = 250
     private const val STOP_JOIN_TIMEOUT_MS = 2000L
     private const val MAX_CONSECUTIVE_IO_ERRORS = 50
+    private const val LIMITED_BROADCAST_HOST = "255.255.255.255"
 
     data class DiscoveredNode(
         val baseUrl: String,
@@ -63,12 +64,17 @@ object LanSyncDiscovery {
         selfNodeId: String,
         groupHash: String,
         timeoutMs: Long,
-        port: Int
+        port: Int,
+        socketFactory: () -> DatagramSocket = { DatagramSocket() }
     ): List<DiscoveredNode> {
         if (selfNodeId.isBlank() || timeoutMs <= 0L || port !in 1..65535 || targets.isEmpty()) {
             return emptyList()
         }
         if (Thread.currentThread().isInterrupted) return emptyList()
+        val allowedTargets = targets.filter { isAllowedScanTarget(it) }
+        if (allowedTargets.isEmpty()) {
+            return emptyList()
+        }
         val probeBytes = try {
             LanSyncProtocol.DiscoveryPacket.discover(selfNodeId, groupHash)
                 .encode()
@@ -79,12 +85,12 @@ object LanSyncDiscovery {
 
         val discovered = LinkedHashMap<String, DiscoveredNode>()
         try {
-            DatagramSocket().use { socket ->
+            socketFactory().use { socket ->
                 try {
                     socket.broadcast = true
                 } catch (_: SocketException) {
                 }
-                for (target in targets) {
+                for (target in allowedTargets) {
                     try {
                         socket.send(DatagramPacket(probeBytes, probeBytes.size, target, port))
                     } catch (_: IOException) {
@@ -203,10 +209,17 @@ object LanSyncDiscovery {
         }
     }
 
-    class Responder @JvmOverloads constructor(
-        private val port: Int = LanSyncProtocol.DEFAULT_DISCOVERY_PORT,
-        private val provider: () -> LanSyncProtocol.DiscoveryPacket?
+    class Responder internal constructor(
+        private val port: Int,
+        private val provider: () -> LanSyncProtocol.DiscoveryPacket?,
+        private val socketBinder: (Int) -> DatagramSocket?
     ) {
+        @JvmOverloads
+        constructor(
+            port: Int = LanSyncProtocol.DEFAULT_DISCOVERY_PORT,
+            provider: () -> LanSyncProtocol.DiscoveryPacket?
+        ) : this(port, provider, ::defaultBindSocket)
+
         private val lock = Any()
         private val running = AtomicBoolean(false)
 
@@ -233,7 +246,7 @@ object LanSyncDiscovery {
                 if (port !in 0..65535) {
                     return false
                 }
-                val boundSocket = bindSocket(port) ?: return false
+                val boundSocket = socketBinder(port) ?: return false
                 socket = boundSocket
                 actualPort = boundSocket.localPort
                 running.set(true)
@@ -247,19 +260,18 @@ object LanSyncDiscovery {
         }
 
         fun stop() {
-            val activeSocket: DatagramSocket?
             val activeWorker: Thread?
             synchronized(lock) {
                 running.set(false)
-                activeSocket = socket
+                val activeSocket = socket
                 socket = null
                 activeWorker = worker
                 worker = null
                 actualPort = 0
-            }
-            try {
-                activeSocket?.close()
-            } catch (_: Exception) {
+                try {
+                    activeSocket?.close()
+                } catch (_: Exception) {
+                }
             }
             if (activeWorker != null && activeWorker !== Thread.currentThread() && activeWorker.isAlive) {
                 try {
@@ -270,52 +282,40 @@ object LanSyncDiscovery {
             }
         }
 
-        private fun bindSocket(requestedPort: Int): DatagramSocket? {
-            var candidate: DatagramSocket? = null
-            return try {
-                candidate = DatagramSocket(null)
-                candidate.reuseAddress = true
-                try {
-                    candidate.broadcast = true
-                } catch (_: SocketException) {
-                }
-                candidate.bind(InetSocketAddress(requestedPort))
-                candidate.soTimeout = RESPONDER_SO_TIMEOUT_MS
-                candidate
-            } catch (_: IOException) {
-                try {
-                    candidate?.close()
-                } catch (_: Exception) {
-                }
-                null
-            } catch (_: SecurityException) {
-                try {
-                    candidate?.close()
-                } catch (_: Exception) {
-                }
-                null
-            }
-        }
-
         private fun serveLoop(sock: DatagramSocket) {
             val buffer = ByteArray(MAX_PACKET_BYTES)
             val packet = DatagramPacket(buffer, buffer.size)
             var consecutiveErrors = 0
-            while (running.get() && !sock.isClosed) {
-                packet.length = buffer.size
-                try {
-                    sock.receive(packet)
-                    consecutiveErrors = 0
-                } catch (_: SocketTimeoutException) {
-                    consecutiveErrors = 0
-                    continue
-                } catch (_: IOException) {
-                    if (!running.get() || sock.isClosed) break
-                    consecutiveErrors++
-                    if (consecutiveErrors > MAX_CONSECUTIVE_IO_ERRORS) break
-                    continue
+            try {
+                while (running.get() && !sock.isClosed) {
+                    packet.length = buffer.size
+                    try {
+                        sock.receive(packet)
+                        consecutiveErrors = 0
+                    } catch (_: SocketTimeoutException) {
+                        consecutiveErrors = 0
+                        continue
+                    } catch (_: IOException) {
+                        if (!running.get() || sock.isClosed) break
+                        consecutiveErrors++
+                        if (consecutiveErrors > MAX_CONSECUTIVE_IO_ERRORS) break
+                        continue
+                    }
+                    handleDatagram(sock, packet)
                 }
-                handleDatagram(sock, packet)
+            } finally {
+                try {
+                    sock.close()
+                } catch (_: Exception) {
+                }
+                synchronized(lock) {
+                    if (socket === sock) {
+                        running.set(false)
+                        socket = null
+                        worker = null
+                        actualPort = 0
+                    }
+                }
             }
         }
 
@@ -357,6 +357,38 @@ object LanSyncDiscovery {
         return "http://$canonicalHost:$httpPort"
     }
 
+    internal fun isAllowedScanTarget(address: InetAddress?): Boolean {
+        val host = address?.hostAddress ?: return false
+        return host == LIMITED_BROADCAST_HOST || DiagnosticManager.isLocalPeer(host)
+    }
+
+    internal fun defaultBindSocket(requestedPort: Int): DatagramSocket? {
+        var candidate: DatagramSocket? = null
+        return try {
+            candidate = DatagramSocket(null)
+            candidate.reuseAddress = true
+            try {
+                candidate.broadcast = true
+            } catch (_: SocketException) {
+            }
+            candidate.bind(InetSocketAddress(requestedPort))
+            candidate.soTimeout = RESPONDER_SO_TIMEOUT_MS
+            candidate
+        } catch (_: IOException) {
+            try {
+                candidate?.close()
+            } catch (_: Exception) {
+            }
+            null
+        } catch (_: SecurityException) {
+            try {
+                candidate?.close()
+            } catch (_: Exception) {
+            }
+            null
+        }
+    }
+
     private fun collectBroadcastTargets(): Set<InetAddress> {
         val targets = LinkedHashSet<InetAddress>()
         try {
@@ -365,14 +397,16 @@ object LanSyncDiscovery {
                 while (interfaces.hasMoreElements()) {
                     val iface = interfaces.nextElement()
                     val usable = try {
-                        iface.isUp && !iface.isLoopback
+                        iface.isUp && !iface.isLoopback && !iface.isPointToPoint
                     } catch (_: SocketException) {
                         false
                     }
                     if (!usable) continue
                     for (ifaceAddr in iface.interfaceAddresses) {
+                        val localHost = ifaceAddr.address?.hostAddress ?: continue
+                        if (!DiagnosticManager.isLocalPeer(localHost)) continue
                         val broadcast = ifaceAddr.broadcast
-                        if (broadcast is Inet4Address) {
+                        if (broadcast is Inet4Address && DiagnosticManager.isLocalPeer(broadcast.hostAddress)) {
                             targets.add(broadcast)
                         }
                     }
@@ -382,7 +416,7 @@ object LanSyncDiscovery {
         } catch (_: SecurityException) {
         }
         try {
-            targets.add(InetAddress.getByName("255.255.255.255"))
+            targets.add(InetAddress.getByName(LIMITED_BROADCAST_HOST))
         } catch (_: IOException) {
         }
         return targets
