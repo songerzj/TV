@@ -16,11 +16,10 @@ import com.github.catvod.Proxy
 import java.io.File
 import java.io.IOException
 import java.util.Locale
+import java.util.concurrent.Executor
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
-import java.util.concurrent.Future
 import java.util.concurrent.ScheduledExecutorService
-import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
@@ -168,7 +167,9 @@ class LanSyncManager internal constructor(
     private val clock: () -> Long,
     private val postMain: (Runnable) -> Unit,
     private val runResponderTask: (Runnable) -> Unit,
-    private val policy: LanSyncSchedulePolicy
+    private val policy: LanSyncSchedulePolicy,
+    workerExecutor: Executor? = null,
+    scheduleDelayed: ((Long, Runnable) -> (() -> Unit))? = null
 ) {
 
     data class SyncResult(
@@ -204,8 +205,9 @@ class LanSyncManager internal constructor(
     @Volatile
     private var activeTransport: LanSyncTransport? = null
 
-    private var activeFuture: Future<*>? = null
-    private var scheduledAutoTask: ScheduledFuture<*>? = null
+    private var activeWorkerThread: Thread? = null
+    private var scheduleGeneration: Long = 0L
+    private var scheduledAutoCancel: (() -> Unit)? = null
     private var responder: ResponderHandle? = null
 
     private val discoveredCache = LinkedHashMap<String, LanSyncDiscovery.DiscoveredNode>()
@@ -215,12 +217,22 @@ class LanSyncManager internal constructor(
     private var journalVersion: Long = 0L
     private var activeSession: MergingJournalStore? = null
 
-    private val worker: ExecutorService = Executors.newSingleThreadExecutor { task ->
+    private val worker: Executor = workerExecutor ?: Executors.newSingleThreadExecutor { task ->
         Thread(task, "LanSync-worker").apply { isDaemon = true }
     }
 
-    private val scheduler: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor { task ->
-        Thread(task, "LanSync-scheduler").apply { isDaemon = true }
+    private val defaultScheduler: ScheduledExecutorService? = if (scheduleDelayed == null) {
+        Executors.newSingleThreadScheduledExecutor { task ->
+            Thread(task, "LanSync-scheduler").apply { isDaemon = true }
+        }
+    } else {
+        null
+    }
+
+    private val delayedScheduler: (Long, Runnable) -> (() -> Unit) = scheduleDelayed ?: { delayMs, task ->
+        val future = defaultScheduler!!.schedule(task, delayMs, TimeUnit.MILLISECONDS)
+        val cancelAction: () -> Unit = { future.cancel(false) }
+        cancelAction
     }
 
     private val scanExecutor: ExecutorService = Executors.newSingleThreadExecutor { task ->
@@ -293,6 +305,9 @@ class LanSyncManager internal constructor(
                     val applied = store.apply(winners, before)
                     state.acknowledge(applied.after.entries, applied.settled)
                     shouldRefreshHistory = applied.updated + applied.deleted > 0
+                    for (id in applied.settled) {
+                        activeSession?.recordInboundRoomRowFingerprintLocked(id, applied.after.fingerprints[id])
+                    }
                 }
                 if (localMutated > 0 || state.observed.size != prevObservedSize || winners.isNotEmpty()) {
                     backingJournal.write(state)
@@ -324,13 +339,13 @@ class LanSyncManager internal constructor(
     fun isRunning(): Boolean = running.get()
 
     fun cancel() {
-        cancelGeneration.incrementAndGet()
         pendingAutoSync.set(false)
         cancelScheduledAutoSync()
-        activeTransport?.cancel()
         synchronized(runLock) {
-            activeFuture?.cancel(true)
+            cancelGeneration.incrementAndGet()
+            activeWorkerThread?.interrupt()
         }
+        activeTransport?.cancel()
     }
 
     fun onAppForeground() {
@@ -445,30 +460,42 @@ class LanSyncManager internal constructor(
     }
 
     private fun scheduleAutoSync(delayMs: Long) {
+        var dispatchImmediately = false
         synchronized(scheduleLock) {
-            scheduledAutoTask?.cancel(false)
-            scheduledAutoTask = null
+            val myGeneration = ++scheduleGeneration
+            scheduledAutoCancel?.invoke()
+            scheduledAutoCancel = null
             if (delayMs <= 0L) {
-                dispatchAutoSync()
+                dispatchImmediately = true
             } else {
-                scheduledAutoTask = scheduler.schedule(
-                    {
-                        synchronized(scheduleLock) {
-                            scheduledAutoTask = null
-                        }
-                        dispatchAutoSync()
-                    },
+                scheduledAutoCancel = delayedScheduler(
                     delayMs,
-                    TimeUnit.MILLISECONDS
+                    Runnable {
+                        val stillCurrent = synchronized(scheduleLock) {
+                            if (myGeneration != scheduleGeneration) {
+                                false
+                            } else {
+                                scheduledAutoCancel = null
+                                true
+                            }
+                        }
+                        if (stillCurrent) {
+                            dispatchAutoSync()
+                        }
+                    }
                 )
             }
+        }
+        if (dispatchImmediately) {
+            dispatchAutoSync()
         }
     }
 
     private fun cancelScheduledAutoSync() {
         synchronized(scheduleLock) {
-            scheduledAutoTask?.cancel(false)
-            scheduledAutoTask = null
+            scheduleGeneration += 1L
+            scheduledAutoCancel?.invoke()
+            scheduledAutoCancel = null
         }
     }
 
@@ -490,14 +517,10 @@ class LanSyncManager internal constructor(
         generation: Long,
         callback: ((SyncResult) -> Unit)?
     ) {
-        synchronized(runLock) {
-            val future = worker.submit {
-                runSyncTask(manual, generation, callback)
-            }
-            activeFuture = future
-            if (generation != cancelGeneration.get()) {
-                future.cancel(true)
-            }
+        // Use execute() (not submit()/Future.cancel) so runSyncTask always executes its finally block
+        // to release running and deliver CODE_SYNC_CANCELED even if canceled while queued.
+        worker.execute {
+            runSyncTask(manual, generation, callback)
         }
     }
 
@@ -509,8 +532,14 @@ class LanSyncManager internal constructor(
         var result: SyncResult? = null
         var notifyHistory = false
         try {
-            // Clear any leftover interrupt state from a previous canceled run before checking generation.
+            // Clear any leftover interrupt state before publishing activeWorkerThread under runLock.
             Thread.interrupted()
+            synchronized(runLock) {
+                activeWorkerThread = Thread.currentThread()
+                if (generation != cancelGeneration.get()) {
+                    Thread.currentThread().interrupt()
+                }
+            }
             checkNotCanceled(generation)
             val outcome = executeSync(manual, generation)
             if (outcome != null) {
@@ -559,7 +588,7 @@ class LanSyncManager internal constructor(
         } finally {
             activeTransport = null
             synchronized(runLock) {
-                activeFuture = null
+                activeWorkerThread = null
             }
             synchronized(journalLock) {
                 activeSession = null
@@ -605,9 +634,9 @@ class LanSyncManager internal constructor(
         val allowed: () -> Boolean = {
             generation == cancelGeneration.get() && !Thread.currentThread().isInterrupted
         }
-        val lockedStore = LockedLocalStore(localStoreProvider(allowed))
         val backingJournal = journalStoreProvider()
         val mergingJournal = MergingJournalStore(backingJournal, selfNodeId)
+        val lockedStore = LockedLocalStore(localStoreProvider(allowed), mergingJournal)
         synchronized(journalLock) {
             activeSession = mergingJournal
         }
@@ -617,6 +646,9 @@ class LanSyncManager internal constructor(
         val cachedRelay = safeCachedRelay().trim()
         val startNow = clock()
         var scannedThisPass = false
+        val triedRelayUrls = LinkedHashSet<String>()
+        var relayAttempted = false
+        var relayUnreachable = false
 
         fun scanAndUpdateCache() {
             checkNotCanceled(generation)
@@ -625,52 +657,81 @@ class LanSyncManager internal constructor(
             recordDiscoveredNodes(found, selfNodeId, clock())
         }
 
+        fun tryRelays(candidates: List<String>): Pair<LanSyncCoordinator.SyncOutcome, String>? {
+            for (url in candidates) {
+                if (url.isBlank() || !triedRelayUrls.add(url)) continue
+                checkNotCanceled(generation)
+                relayAttempted = true
+                val transport = createTransport(
+                    LanSyncTransport.DEFAULT_CONNECT_TIMEOUT_MS,
+                    LanSyncTransport.DEFAULT_READ_TIMEOUT_MS,
+                    generation,
+                    mergingJournal
+                )
+                try {
+                    val outcome = LanSyncCoordinator.syncTarget(
+                        store = lockedStore,
+                        journal = mergingJournal,
+                        client = transport,
+                        target = LanSyncCoordinator.Target(url, LanSyncCoordinator.ROLE_RELAY),
+                        selfNodeId = selfNodeId,
+                        token = options.token,
+                        now = clock()
+                    )
+                    return outcome to url
+                } catch (e: LanSyncCoordinator.Failure) {
+                    if (isFatalRelayFailure(e.code)) throw e
+                    checkNotCanceled(generation)
+                    relayUnreachable = true
+                } catch (_: IOException) {
+                    checkNotCanceled(generation)
+                    relayUnreachable = true
+                }
+            }
+            return null
+        }
+
+        fun finishRelayHit(hit: Pair<LanSyncCoordinator.SyncOutcome, String>): LanSyncCoordinator.SyncOutcome {
+            val (outcome, winningUrl) = hit
+            if (outcome.mode == LanSyncCoordinator.Mode.RELAY) {
+                policy.clearRelayCooldown()
+                if ((configuredRelay.isEmpty() || winningUrl != configuredRelay) && winningUrl != cachedRelay) {
+                    safeUpdateCachedRelay(winningUrl)
+                }
+            }
+            return outcome
+        }
+
+        fun tryPeers(peerUrls: List<String>): LanSyncCoordinator.SyncOutcome {
+            checkNotCanceled(generation)
+            val peerTransport = createTransport(
+                P2P_CONNECT_TIMEOUT_MS,
+                LanSyncTransport.DEFAULT_READ_TIMEOUT_MS,
+                generation,
+                mergingJournal
+            )
+            return LanSyncCoordinator.syncHybrid(
+                store = lockedStore,
+                journal = mergingJournal,
+                client = peerTransport,
+                relayUrls = emptyList(),
+                peerUrls = peerUrls,
+                allowP2pFallback = true,
+                selfNodeId = selfNodeId,
+                token = options.token,
+                now = clock()
+            )
+        }
+
         // Phase 1: Relay attempt (bypassed during automatic cooldown window so P2P fallback is immediate).
         val shouldTryRelay = manual || !policy.isRelayInCooldown(startNow)
         if (shouldTryRelay) {
             if (configuredRelay.isEmpty() &&
                 cachedRelay.isEmpty() &&
                 cachedMatchingRelays(expectedGroupHash, selfNodeId, startNow).isEmpty() &&
-                !isDiscoveryCacheFresh(startNow)
+                (manual || !isEmptyRelayScanInCooldown(startNow))
             ) {
                 scanAndUpdateCache()
-            }
-
-            val triedRelayUrls = LinkedHashSet<String>()
-            var relayAttempted = false
-            var relayUnreachable = false
-
-            fun tryRelays(candidates: List<String>): Pair<LanSyncCoordinator.SyncOutcome, String>? {
-                for (url in candidates) {
-                    if (url.isBlank() || !triedRelayUrls.add(url)) continue
-                    checkNotCanceled(generation)
-                    relayAttempted = true
-                    val transport = createTransport(
-                        LanSyncTransport.DEFAULT_CONNECT_TIMEOUT_MS,
-                        LanSyncTransport.DEFAULT_READ_TIMEOUT_MS,
-                        generation
-                    )
-                    try {
-                        val outcome = LanSyncCoordinator.syncTarget(
-                            store = lockedStore,
-                            journal = mergingJournal,
-                            client = transport,
-                            target = LanSyncCoordinator.Target(url, LanSyncCoordinator.ROLE_RELAY),
-                            selfNodeId = selfNodeId,
-                            token = options.token,
-                            now = clock()
-                        )
-                        return outcome to url
-                    } catch (e: LanSyncCoordinator.Failure) {
-                        if (isFatalRelayFailure(e.code)) throw e
-                        checkNotCanceled(generation)
-                        relayUnreachable = true
-                    } catch (_: IOException) {
-                        checkNotCanceled(generation)
-                        relayUnreachable = true
-                    }
-                }
-                return null
             }
 
             val initialRelays = collectRelayCandidates(
@@ -690,14 +751,7 @@ class LanSyncManager internal constructor(
             }
 
             if (relayHit != null) {
-                val (outcome, winningUrl) = relayHit
-                if (outcome.mode == LanSyncCoordinator.Mode.RELAY) {
-                    policy.clearRelayCooldown()
-                    if ((configuredRelay.isEmpty() || winningUrl != configuredRelay) && winningUrl != cachedRelay) {
-                        safeUpdateCachedRelay(winningUrl)
-                    }
-                }
-                return outcome
+                return finishRelayHit(relayHit)
             }
 
             if (relayAttempted && relayUnreachable) {
@@ -714,6 +768,12 @@ class LanSyncManager internal constructor(
         var peerUrls = cachedMatchingPeers(expectedGroupHash, selfNodeId, clock())
         if (peerUrls.isEmpty() && !scannedThisPass) {
             scanAndUpdateCache()
+            // If this scan discovered a live matching relay, prefer it immediately over P2P fallback.
+            val phase2Relays = cachedMatchingRelays(expectedGroupHash, selfNodeId, clock())
+            val phase2RelayHit = tryRelays(phase2Relays)
+            if (phase2RelayHit != null) {
+                return finishRelayHit(phase2RelayHit)
+            }
             peerUrls = cachedMatchingPeers(expectedGroupHash, selfNodeId, clock())
         }
         if (peerUrls.isEmpty()) {
@@ -721,23 +781,22 @@ class LanSyncManager internal constructor(
             throw LanSyncCoordinator.Failure(LanSyncCoordinator.CODE_NO_REACHABLE_TARGET)
         }
 
-        checkNotCanceled(generation)
-        val peerTransport = createTransport(
-            P2P_CONNECT_TIMEOUT_MS,
-            LanSyncTransport.DEFAULT_READ_TIMEOUT_MS,
-            generation
-        )
-        return LanSyncCoordinator.syncHybrid(
-            store = lockedStore,
-            journal = mergingJournal,
-            client = peerTransport,
-            relayUrls = emptyList(),
-            peerUrls = peerUrls,
-            allowP2pFallback = true,
-            selfNodeId = selfNodeId,
-            token = options.token,
-            now = clock()
-        )
+        return try {
+            tryPeers(peerUrls)
+        } catch (e: LanSyncCoordinator.Failure) {
+            if (e.code != LanSyncCoordinator.CODE_NO_REACHABLE_TARGET || !manual || scannedThisPass) {
+                throw e
+            }
+            scanAndUpdateCache()
+            val refreshedRelays = cachedMatchingRelays(expectedGroupHash, selfNodeId, clock())
+            val refreshedRelayHit = tryRelays(refreshedRelays)
+            if (refreshedRelayHit != null) {
+                return finishRelayHit(refreshedRelayHit)
+            }
+            val refreshedPeers = cachedMatchingPeers(expectedGroupHash, selfNodeId, clock())
+            if (refreshedPeers.isEmpty()) throw e
+            tryPeers(refreshedPeers)
+        }
     }
 
     private fun observeLocalOnce(
@@ -768,7 +827,8 @@ class LanSyncManager internal constructor(
     private fun createTransport(
         connectTimeoutMs: Long,
         readTimeoutMs: Long,
-        generation: Long
+        generation: Long,
+        session: MergingJournalStore
     ): LanSyncCoordinator.RemoteClient {
         val client = clientFactory(connectTimeoutMs, readTimeoutMs)
         if (client is LanSyncTransport) {
@@ -778,7 +838,22 @@ class LanSyncManager internal constructor(
                 throw LanSyncCoordinator.Failure(LanSyncCoordinator.CODE_SYNC_CANCELED)
             }
         }
-        return client
+        return object : LanSyncCoordinator.RemoteClient {
+            override fun info(baseUrl: String): LanSyncProtocol.NodeInfo {
+                val info = client.info(baseUrl)
+                session.setCurrentTargetNodeId(info.nodeId)
+                return info
+            }
+
+            override fun pull(baseUrl: String, since: Long, limit: Int, token: String): LanSyncProtocol.ChangesPage =
+                client.pull(baseUrl, since, limit, token)
+
+            override fun push(
+                baseUrl: String,
+                request: LanSyncProtocol.PushRequest,
+                token: String
+            ): LanSyncProtocol.PushResponse = client.push(baseUrl, request, token)
+        }
     }
 
     private fun updateResponderAsync() {
@@ -861,8 +936,10 @@ class LanSyncManager internal constructor(
         }
     }
 
-    private fun isDiscoveryCacheFresh(nowMs: Long): Boolean = synchronized(discoveryLock) {
-        lastScanAtMs != Long.MIN_VALUE && nowMs >= lastScanAtMs && nowMs - lastScanAtMs < DISCOVERY_CACHE_TTL_MS
+    private fun isEmptyRelayScanInCooldown(nowMs: Long): Boolean = synchronized(discoveryLock) {
+        lastScanAtMs != Long.MIN_VALUE &&
+            nowMs >= lastScanAtMs &&
+            nowMs - lastScanAtMs < EMPTY_RELAY_RESCAN_COOLDOWN_MS
     }
 
     private fun cachedMatchingRelays(
@@ -934,24 +1011,48 @@ class LanSyncManager internal constructor(
         }
     }
 
+    internal fun runWithOutboundSessionForTest(
+        backing: LanSyncJournal.Store,
+        delegate: LanSyncCoordinator.LocalStore,
+        selfNodeId: String,
+        block: (LanSyncJournal.Store, LanSyncCoordinator.LocalStore) -> Unit
+    ) {
+        val session = MergingJournalStore(backing, selfNodeId)
+        val lockedStore = LockedLocalStore(delegate, session)
+        synchronized(journalLock) {
+            activeSession = session
+        }
+        try {
+            block(session, lockedStore)
+        } finally {
+            synchronized(journalLock) {
+                activeSession = null
+            }
+        }
+    }
+
     private inner class LockedLocalStore(
-        private val delegate: LanSyncCoordinator.LocalStore
+        private val delegate: LanSyncCoordinator.LocalStore,
+        private val session: MergingJournalStore
     ) : LanSyncCoordinator.LocalStore {
         override fun snapshot(): LanSyncCoordinator.Snapshot = synchronized(journalLock) {
-            delegate.snapshot()
+            val snap = delegate.snapshot()
+            session.captureDiskAtSnapshotLocked()
+            snap
         }
 
         override fun apply(
             winners: List<LanHistoryEntry>,
             before: LanSyncCoordinator.Snapshot
         ): LanSyncCoordinator.Applied = synchronized(journalLock) {
-            delegate.apply(winners, before)
+            session.applyWinnersAtomicallyLocked(delegate, winners, before)
         }
     }
 
     /**
-     * Journal wrapper for an outbound sync session. Acquires [journalLock] only around disk I/O
-     * and merges with any concurrent inbound writes so neither inbound entries nor peer cursors are lost.
+     * Journal wrapper for an outbound sync session. Acquires [journalLock] only around local
+     * Room/disk operations, keeps Room + journal commits atomic on remote apply, and merges with
+     * any concurrent inbound writes so neither inbound records nor peer cursors are lost.
      */
     private inner class MergingJournalStore(
         private val backing: LanSyncJournal.Store,
@@ -960,13 +1061,95 @@ class LanSyncManager internal constructor(
         private var baseVersion: Long = -1L
         private var baseEpoch: String = ""
         private var baseChanges: Map<String, LanSyncJournal.StoredChange> = emptyMap()
-        private var baseObserved: Map<String, String> = emptyMap()
+        private var baseObserved: MutableMap<String, String> = HashMap()
+        private var observedAtLastSnapshot: Map<String, String> = emptyMap()
+        private var changesAtLastSnapshot: Map<String, LanSyncJournal.StoredChange> = emptyMap()
+        private val inboundAppliedRoomRowFp = HashMap<String, String?>()
         private var minInboundSeqForSession: Long = Long.MAX_VALUE
 
+        @Volatile
+        private var currentTargetNodeId: String = ""
+
+        fun setCurrentTargetNodeId(nodeId: String) {
+            currentTargetNodeId = nodeId
+        }
+
+        // Must be called while holding journalLock.
         fun onConcurrentInboundSeq(firstNewSeq: Long) {
             if (firstNewSeq < minInboundSeqForSession) {
                 minInboundSeqForSession = firstNewSeq
             }
+        }
+
+        // Must be called while holding journalLock.
+        fun recordInboundRoomRowFingerprintLocked(id: String, rowFingerprint: String?) {
+            inboundAppliedRoomRowFp[id] = rowFingerprint
+        }
+
+        // Must be called while holding journalLock right after delegate.snapshot().
+        fun captureDiskAtSnapshotLocked() {
+            if (journalVersion == baseVersion) {
+                observedAtLastSnapshot = HashMap(baseObserved)
+                changesAtLastSnapshot = HashMap(baseChanges)
+            } else {
+                val disk = backing.read()
+                observedAtLastSnapshot = HashMap(disk.observed)
+                changesAtLastSnapshot = HashMap(disk.changes)
+            }
+        }
+
+        // Must be called while holding journalLock.
+        fun applyWinnersAtomicallyLocked(
+            delegate: LanSyncCoordinator.LocalStore,
+            winners: List<LanHistoryEntry>,
+            before: LanSyncCoordinator.Snapshot
+        ): LanSyncCoordinator.Applied {
+            val disk = backing.read()
+            val filtered = ArrayList<LanHistoryEntry>(winners.size)
+            for (entry in winners) {
+                val diskChange = disk.changes[entry.id()]
+                if (diskChange == null || LanHistoryEntry.compare(entry, diskChange.entry) > 0) {
+                    filtered.add(entry)
+                }
+            }
+            if (filtered.isEmpty()) {
+                return LanSyncCoordinator.Applied(delegate.snapshot(), emptySet(), 0, 0, 0)
+            }
+
+            val effectiveFingerprints = HashMap(before.fingerprints)
+            for (entry in filtered) {
+                val id = entry.id()
+                if (inboundAppliedRoomRowFp.containsKey(id)) {
+                    val inboundRowFp = inboundAppliedRoomRowFp[id]
+                    if (inboundRowFp == null) {
+                        effectiveFingerprints.remove(id)
+                    } else {
+                        effectiveFingerprints[id] = inboundRowFp
+                    }
+                }
+            }
+            val effectiveBefore = LanSyncCoordinator.Snapshot(before.entries, effectiveFingerprints)
+            val applied = delegate.apply(filtered, effectiveBefore)
+
+            // Atomically commit applied winners + observed entries before releasing journalLock so
+            // inbound handlers never observe Room ahead of the journal and synthesize fake local edits.
+            val originNodeId = currentTargetNodeId.ifEmpty { selfNodeId }
+            val committedWinners = disk.applyRemoteWinning(filtered, originNodeId, clock())
+            disk.acknowledge(applied.after.entries, applied.settled)
+            if (committedWinners.isNotEmpty() || applied.settled.isNotEmpty()) {
+                backing.write(disk)
+                journalVersion += 1L
+                for (id in applied.settled) {
+                    val settledFp = disk.observed[id]
+                    if (settledFp == null) {
+                        baseObserved.remove(id)
+                    } else {
+                        baseObserved[id] = settledFp
+                    }
+                    inboundAppliedRoomRowFp.remove(id)
+                }
+            }
+            return applied
         }
 
         override fun read(): LanSyncJournal.State = synchronized(journalLock) {
@@ -975,6 +1158,9 @@ class LanSyncManager internal constructor(
             baseEpoch = state.epoch
             baseChanges = HashMap(state.changes)
             baseObserved = HashMap(state.observed)
+            observedAtLastSnapshot = HashMap(state.observed)
+            changesAtLastSnapshot = HashMap(state.changes)
+            inboundAppliedRoomRowFp.clear()
             minInboundSeqForSession = Long.MAX_VALUE
             state
         }
@@ -1067,15 +1253,19 @@ class LanSyncManager internal constructor(
             disk: LanSyncJournal.State
         ): Boolean {
             if (outChange.originNodeId != selfNodeId) return false
-            val diskChange = disk.changes[id] ?: return false
             val baseFp = baseObserved[id]
             val diskFp = disk.observed[id]
+            val snapFp = observedAtLastSnapshot[id]
             if (!outChange.entry.deleted) {
-                // Inbound push wrote this exact row into Room between outbound's read() and snapshot().
-                return diskFp != baseFp && diskFp == outChange.entry.fingerprint()
+                val fp = outChange.entry.fingerprint()
+                // Inbound push (even followed by a second inbound push) wrote this exact row before snapshot().
+                val matchedAtSnapshot = snapFp != baseFp && snapFp == fp && changesAtLastSnapshot.containsKey(id)
+                val matchedOnDisk = diskFp != baseFp && diskFp == fp && disk.changes.containsKey(id)
+                return matchedAtSnapshot || matchedOnDisk
             }
-            // Inbound push applied a tombstone between outbound's read() and snapshot().
-            return diskFp == null && baseFp != null && diskChange.entry.deleted
+            val tombAtSnapshot = snapFp == null && baseFp != null && changesAtLastSnapshot[id]?.entry?.deleted == true
+            val tombOnDisk = diskFp == null && baseFp != null && disk.changes[id]?.entry?.deleted == true
+            return tombAtSnapshot || tombOnDisk
         }
 
         private fun clampPeersForConcurrentInbound(peers: MutableMap<String, LanSyncJournal.PeerCursor>) {
@@ -1159,6 +1349,7 @@ class LanSyncManager internal constructor(
         private const val AUTO_SCAN_TIMEOUT_MS = 1200L
         private const val P2P_CONNECT_TIMEOUT_MS = 1200L
         private const val DISCOVERY_CACHE_TTL_MS = 300_000L
+        private const val EMPTY_RELAY_RESCAN_COOLDOWN_MS = LanSyncSchedulePolicy.RELAY_COOLDOWN_MS
         private const val MAX_NAME_LENGTH = 256
 
         private val mainHandler: Handler? by lazy {
