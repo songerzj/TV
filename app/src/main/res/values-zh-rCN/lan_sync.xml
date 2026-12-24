@@ -31,6 +31,7 @@
     <string name="lan_sync_finished">%1$s · 更新 %2$d，删除 %3$d，跳过 %4$d，推送 %5$d</string>
     <string name="lan_sync_enable_first">请先启用局域网增量历史同步。</string>
     <string name="lan_sync_token_required">请填写同步密码。</string>
+    <string name="lan_sync_invalid_token">同步密码仅支持可打印 ASCII 字符。</string>
     <string name="lan_sync_invalid_url">请输入有效的局域网 HTTP 中继地址（如 http://192.168.1.10:9979）。</string>
     <string name="lan_sync_auth_error">同步密码与目标服务不一致，请检查密码。</string>
     <string name="lan_sync_no_target">未找到可连接的局域网中继或直连设备。</string>

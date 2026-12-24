@@ -68,7 +68,7 @@ To uninstall (preserves `state.json` and `token.txt` unless `-RemoveData` is pas
 | `--token` | `TV_LAN_SYNC_TOKEN` | `token.txt` | Optional auth token override |
 | `--show-token` | — | `false` | Print active token + `groupHash` and exit |
 
-Token precedence: `--token` / `TV_LAN_SYNC_TOKEN` > existing `<data-dir>/token.txt` > auto-generated 12-character password written atomically to `<data-dir>/token.txt`.
+Token precedence: `--token` / `TV_LAN_SYNC_TOKEN` > existing `<data-dir>/token.txt` > auto-generated 12-character password written atomically to `<data-dir>/token.txt`. Custom tokens must use printable ASCII characters only (`0x20`–`0x7E`, leading/trailing whitespace trimmed).
 
 ## Security & Protocol Boundaries
 

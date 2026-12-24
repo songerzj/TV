@@ -1,9 +1,16 @@
 package com.fongmi.android.tv.sync.lan
 
 import android.content.SharedPreferences
+import com.fongmi.android.tv.R
 import com.fongmi.android.tv.bean.Config
+import com.fongmi.android.tv.bean.Episode
+import com.fongmi.android.tv.bean.Flag
 import com.fongmi.android.tv.bean.History
+import com.fongmi.android.tv.playback.vod.VodPlaybackController
+import com.fongmi.android.tv.playback.vod.VodPlaybackHost
+import com.fongmi.android.tv.playback.vod.VodPlaybackState
 import com.fongmi.android.tv.sync.SyncDocument
+import com.fongmi.android.tv.ui.dialog.LanSyncDialog
 import com.google.gson.JsonObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -13,6 +20,8 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.lang.reflect.Proxy
+import java.util.Collections
 
 class LanHistoryStoreTest {
 
@@ -700,6 +709,179 @@ class LanHistoryStoreTest {
         assertEquals("tmdb:tv:12345", afterAdvance.mediaRef)
         assertNull(afterAdvance.mediaSeason)
         assertNull(afterAdvance.mediaEpisode)
+    }
+
+    @Test
+    fun tvLibraryToMobileEpisodeAdvanceClearsStaleCoordinatesOnRoundTrip() {
+        // 1. TV Library watches S1E3 ("第03集") and syncs to Mobile.
+        val tvHistory = History().apply {
+            key = "site@@@show1@@@1"
+            cid = 1
+            vodName = "测试剧集"
+            vodFlag = "线路1"
+            vodRemarks = "第03集"
+            episodeUrl = "ep3-tv-url"
+            createTime = 1000L
+            position = 600_000L
+            duration = 2_400_000L
+            mediaRef = "tmdb:tv:12345"
+            mediaSeason = 1
+            mediaEpisode = 3
+        }
+        val tvEntry = LanHistoryMapper.toEntry(tvHistory, scopeA)
+        val mobileHistory = LanHistoryMapper.mergeIntoLocal(tvEntry, local = null, cid = 2)
+        assertEquals("tmdb:tv:12345", mobileHistory.mediaRef)
+        assertEquals(1, mobileHistory.mediaSeason)
+        assertEquals(3, mobileHistory.mediaEpisode)
+        assertEquals("第03集", mobileHistory.vodRemarks)
+
+        // Wire a Mobile VodPlaybackController over mobileHistory.
+        val ep3 = Episode.create("第03集", "ep3-mobile-url")
+        val ep5 = Episode.create("第05集", "ep5-mobile-url")
+        val flag = Flag.create("线路1").apply {
+            episodes.add(ep3)
+            episodes.add(ep5)
+            toggle(true, ep3)
+        }
+        val mobileState = VodPlaybackState().apply {
+            history = mobileHistory
+            flags = Collections.singletonList(flag)
+        }
+        val mobileHost = Proxy.newProxyInstance(
+            VodPlaybackHost::class.java.classLoader,
+            arrayOf(VodPlaybackHost::class.java)
+        ) { _, method, _ ->
+            when (method.returnType) {
+                String::class.java -> ""
+                Boolean::class.javaPrimitiveType -> false
+                Long::class.javaPrimitiveType -> 0L
+                Int::class.javaPrimitiveType -> 0
+                else -> null
+            }
+        } as VodPlaybackHost
+        val mobileController = VodPlaybackController(mobileHost, mobileState)
+
+        // 2. Same-episode open + seek on Mobile preserves mediaSeason=1 and mediaEpisode=3.
+        mobileController.selectEpisode(ep3)
+        mobileHistory.position = 900_000L
+        mobileHistory.createTime = 2000L
+        val sameEpisodeRoundTrip = LanHistoryMapper.mergeIntoLocal(
+            LanHistoryMapper.toEntry(mobileHistory, scopeA),
+            local = tvHistory,
+            cid = 1
+        )
+        assertEquals("tmdb:tv:12345", sameEpisodeRoundTrip.mediaRef)
+        assertEquals(1, sameEpisodeRoundTrip.mediaSeason)
+        assertEquals(3, sameEpisodeRoundTrip.mediaEpisode)
+        assertEquals("第03集", sameEpisodeRoundTrip.vodRemarks)
+        assertEquals(900_000L, sameEpisodeRoundTrip.position)
+
+        // 3. Episode advance to Episode 5 on Mobile clears stale S1E3 coordinates while preserving mediaRef.
+        mobileController.selectEpisode(ep5)
+        assertEquals("tmdb:tv:12345", mobileHistory.mediaRef)
+        assertNull(mobileHistory.mediaSeason)
+        assertNull(mobileHistory.mediaEpisode)
+        assertEquals("第05集", mobileHistory.vodRemarks)
+        mobileHistory.position = 120_000L
+        mobileHistory.duration = 2_400_000L
+        mobileHistory.createTime = 3000L
+
+        // 4. Mobile syncs back to TV -> TV preserves mediaRef, clears stale S1E3 coordinates, and shows 第05集.
+        val mobileAdvanceEntry = LanHistoryMapper.toEntry(mobileHistory, scopeA)
+        assertFalse(mobileAdvanceEntry.value.has("mediaSeason"))
+        assertFalse(mobileAdvanceEntry.value.has("mediaEpisode"))
+        assertEquals("tmdb:tv:12345", mobileAdvanceEntry.value.get("mediaRef").asString)
+
+        val tvAfterRoundTrip = LanHistoryMapper.mergeIntoLocal(
+            mobileAdvanceEntry,
+            local = sameEpisodeRoundTrip,
+            cid = 1
+        )
+        assertEquals("第05集", tvAfterRoundTrip.vodRemarks)
+        assertEquals(120_000L, tvAfterRoundTrip.position)
+        assertEquals("tmdb:tv:12345", tvAfterRoundTrip.mediaRef)
+        assertNull(tvAfterRoundTrip.mediaSeason)
+        assertNull(tvAfterRoundTrip.mediaEpisode)
+    }
+
+    @Test
+    fun settingsClearCachedRelayOnRelayUrlChangeEnforceAsciiTokensMaskToStringAndCommitAdoptedNodeId() {
+        val lanPrefs = FakeSharedPreferences()
+        val webdavPrefs = FakeSharedPreferences()
+
+        // Finding 11: Options.toString() masks plaintext token.
+        val withSecret = LanSyncSettings.Options(true, "http://192.168.1.10:9979", "topSecretToken99", true)
+        assertFalse(withSecret.toString().contains("topSecretToken99"))
+        assertTrue(withSecret.toString().contains("token=***"))
+        val emptyToken = LanSyncSettings.Options(false, "", "   ", true)
+        assertTrue(emptyToken.toString().contains("token=<empty>"))
+
+        // Finding 8: Non-printable-ASCII tokens are rejected by isValidToken, isValid, and saveOptions.
+        for (badToken in listOf("密码123", "abc\ndef", "abc\tdef", "abc\u007fdef", "emoji😀")) {
+            assertFalse(badToken, LanSyncSettings.isValidToken(badToken))
+            assertFalse(badToken, LanSyncSettings.Options(true, "", badToken, true).isValid())
+            val enabledErr = assertThrows(badToken, IllegalArgumentException::class.java) {
+                LanSyncSettings.saveOptions(lanPrefs, LanSyncSettings.Options(true, "", badToken, true))
+            }
+            assertEquals(LanSyncSettings.CODE_INVALID_TOKEN, enabledErr.message)
+            val disabledErr = assertThrows(badToken, IllegalArgumentException::class.java) {
+                LanSyncSettings.saveOptions(lanPrefs, LanSyncSettings.Options(false, "", badToken, true))
+            }
+            assertEquals(LanSyncSettings.CODE_INVALID_TOKEN, disabledErr.message)
+        }
+        assertTrue(LanSyncSettings.isValidToken("ab3k9xqp4mtz"))
+        assertTrue(LanSyncSettings.isValidToken(" Pass!@#123 "))
+
+        // Finding 2: Editing relayUrl clears KEY_CACHED_RELAY_URL even when token/groupHash is unchanged.
+        LanSyncSettings.saveOptions(lanPrefs, LanSyncSettings.Options(true, "192.168.1.10", "secret123456", true))
+        LanSyncSettings.writeCachedRelayUrl(lanPrefs, "http://192.168.1.25:9979")
+        assertEquals("http://192.168.1.25:9979", LanSyncSettings.readCachedRelayUrl(lanPrefs))
+        LanSyncSettings.saveOptions(lanPrefs, LanSyncSettings.Options(true, "192.168.1.30", "secret123456", true))
+        assertEquals("", LanSyncSettings.readCachedRelayUrl(lanPrefs))
+
+        // Clearing relayUrl back to auto-discover also clears cachedRelayUrl.
+        LanSyncSettings.writeCachedRelayUrl(lanPrefs, "http://192.168.1.25:9979")
+        LanSyncSettings.saveOptions(lanPrefs, LanSyncSettings.Options(true, "", "secret123456", true))
+        assertEquals("", LanSyncSettings.readCachedRelayUrl(lanPrefs))
+
+        // Finding 15b: Adopting webdav-sync UUID commits synchronously and throws DEVICE_ID_SAVE_FAILED on failure.
+        webdavPrefs.edit().putString("device", "webdav-adopted-uuid").commit()
+        val brokenLan = FakeSharedPreferences().apply { failCommits = true }
+        val adoptErr = assertThrows(IllegalStateException::class.java) {
+            LanSyncSettings.resolveNodeId(brokenLan, webdavPrefs)
+        }
+        assertEquals("DEVICE_ID_SAVE_FAILED", adoptErr.message)
+    }
+
+    @Test
+    fun dialogStatusSummaryChecksDisabledBeforeRunningAndMapsInvalidToken() {
+        val getStr: (Int, Array<out Any>) -> String = { resId, args ->
+            if (args.isEmpty()) "res:$resId" else "res:$resId:${args.joinToString(",")}"
+        }
+        val fmtTime: (Long) -> CharSequence = { "12-24 10:00" }
+
+        // Finding 5: Disabled options must show Off even while a canceled sync run is still unwinding.
+        assertEquals(
+            "res:${R.string.lan_sync_status_off}",
+            LanSyncDialog.formatStatusSummary(
+                running = true,
+                options = LanSyncSettings.Options(enabled = false, token = "secret123456"),
+                last = LanSyncSettings.LastStatus.EMPTY,
+                getString = getStr,
+                formatTime = fmtTime
+            )
+        )
+        assertEquals(
+            "res:${R.string.lan_sync_running}",
+            LanSyncDialog.formatStatusSummary(
+                running = true,
+                options = LanSyncSettings.Options(enabled = true, token = "secret123456"),
+                last = LanSyncSettings.LastStatus.EMPTY,
+                getString = getStr,
+                formatTime = fmtTime
+            )
+        )
+        assertEquals(R.string.lan_sync_invalid_token, LanSyncDialog.errorTextRes(LanSyncSettings.CODE_INVALID_TOKEN))
     }
 
     private fun config(id: Int, type: Int, url: String, time: Long): Config = Config().apply {

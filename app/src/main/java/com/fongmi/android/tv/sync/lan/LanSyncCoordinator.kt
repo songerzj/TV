@@ -402,6 +402,11 @@ object LanSyncCoordinator {
                 if (response.nodeId != targetNodeId) {
                     throw Failure(CODE_PROTOCOL_MISMATCH, "NODE_ID_MISMATCH")
                 }
+                if (response.accepted > batch.size ||
+                    response.accepted.toLong() + response.ignored.toLong() > batch.size.toLong()
+                ) {
+                    throw Failure(CODE_PROTOCOL_MISMATCH, "INVALID_PUSH_RESPONSE")
+                }
                 pushed += response.accepted
 
                 if (response.epoch != cursor.epoch) {

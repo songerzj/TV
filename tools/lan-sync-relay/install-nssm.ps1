@@ -100,14 +100,26 @@ function Resolve-NssmExecutable {
     throw "nssm.exe was not found. Install NSSM (e.g. 'winget install NSSM.NSSM' or from https://nssm.cc/) or pass -NssmPath <path\to\nssm.exe>."
 }
 
+function Format-Win32Arg {
+    param([string]$Value)
+    $escaped = [Regex]::Replace($Value, '(\\*)"', '$1$1\"')
+    $escaped = [Regex]::Replace($escaped, '(\\+)$', '$1$1')
+    return "`"$escaped`""
+}
+
 function Invoke-Nssm {
     param(
         [string]$Executable,
         [string[]]$Arguments
     )
-    & $Executable @Arguments
-    if ($LASTEXITCODE -ne 0) {
-        throw "NSSM command failed (exit $LASTEXITCODE): nssm $($Arguments -join ' ')"
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $Executable
+    $psi.Arguments = ($Arguments | ForEach-Object { Format-Win32Arg $_ }) -join " "
+    $psi.UseShellExecute = $false
+    $process = [System.Diagnostics.Process]::Start($psi)
+    $process.WaitForExit()
+    if ($process.ExitCode -ne 0) {
+        throw "NSSM command failed (exit $($process.ExitCode)): nssm $($Arguments -join ' ')"
     }
 }
 
@@ -184,16 +196,23 @@ if ($existing) {
 $stdoutLog = Join-Path $LogDir "relay-stdout.log"
 $stderrLog = Join-Path $LogDir "relay-stderr.log"
 
-$installArgs = @(
-    "install", $ServiceName, $resolvedPython,
-    "-u", "lan_sync_relay.py",
-    "--host", $HostAddress,
-    "--port", "$Port",
-    "--discover-port", "$DiscoverPort",
-    "--data-dir", $DataDir,
-    "--name", $RelayName
-)
-Invoke-Nssm -Executable $resolvedNssm -Arguments $installArgs
+$appParameters = @(
+    "-u"
+    (Format-Win32Arg $relayScript)
+    "--host"
+    (Format-Win32Arg $HostAddress)
+    "--port"
+    "$Port"
+    "--discover-port"
+    "$DiscoverPort"
+    "--data-dir"
+    (Format-Win32Arg $DataDir)
+    "--name"
+    (Format-Win32Arg $RelayName)
+) -join " "
+
+Invoke-Nssm -Executable $resolvedNssm -Arguments @("install", $ServiceName, $resolvedPython)
+Invoke-Nssm -Executable $resolvedNssm -Arguments @("set", $ServiceName, "AppParameters", $appParameters)
 Invoke-Nssm -Executable $resolvedNssm -Arguments @("set", $ServiceName, "AppDirectory", $PSScriptRoot)
 Invoke-Nssm -Executable $resolvedNssm -Arguments @("set", $ServiceName, "DisplayName", "TV LAN History Sync Relay")
 Invoke-Nssm -Executable $resolvedNssm -Arguments @("set", $ServiceName, "Description", "24/7 LAN incremental playback history sync relay for TV")

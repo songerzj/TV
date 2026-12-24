@@ -6,7 +6,7 @@
 
 - **Windows 中继优先**：在局域网常驻电脑上运行 `tools/lan-sync-relay/` 中的纯 Python 中继服务。各设备按单调递增序列号（`seq`）拉取增量并推送本地变更，支持离线异步同步，无需两台设备同时在线。
 - **P2P 直连回退**：当中继离线或未部署，且开启“中继不可用时允许 P2P 直连回退”时，客户端通过局域网 UDP 发现（默认端口 `9980`）查找同一密码组内的在线 TV / 手机设备，直接经应用内置 HTTP 服务完成增量互推（每轮最多 3 台同组设备）。
-- **确定性合并**：每条记录按 `revision`、删除优先、内容指纹与设备 ID 独立合并；本地日志（`journal.json`）在网络请求前记录变更与离线删除标记（tombstone），网络中断不会丢失修改。
+- **确定性合并**：每条记录按 `revision`、设备 ID、删除标记（删除优先）与规范化内容独立合并；本地日志（`journal.json`）在网络请求前记录变更与离线删除标记（tombstone），网络中断不会丢失修改。
 
 ## Windows 中继部署（NSSM 常驻服务）
 
@@ -30,7 +30,7 @@
 python lan_sync_relay.py --data-dir "C:\ProgramData\TVLanSync" --show-token
 ```
 
-3. 如需更换密码，编辑或删除 `token.txt` 后重启服务即可。仅做前台测试可直接运行 `python -u lan_sync_relay.py`。卸载服务执行：
+3. 如需更换密码，编辑（仅使用可打印 ASCII 字符）或删除 `token.txt` 后重启服务即可。仅做前台测试可直接运行 `python -u lan_sync_relay.py`。卸载服务执行：
 
 ```powershell
 .\uninstall-nssm.ps1
@@ -45,7 +45,7 @@ python lan_sync_relay.py --data-dir "C:\ProgramData\TVLanSync" --show-token
 
 配置步骤：
 1. 勾选**启用局域网增量历史同步**。
-2. 填写**同步密码**（必填），与 Windows 中继 `token.txt` 或其他同步设备保持一致。
+2. 填写**同步密码**（必填，仅支持可打印 ASCII 字符），与 Windows 中继 `token.txt` 或其他同步设备保持一致。
 3. **中继服务地址**可留空自动发现，也可点击**扫描局域网服务**从列表中选择中继，或手动输入如 `http://192.168.1.10:9979`。
    - 扫描列表会显示节点名称、角色（中继 / 直连设备）、地址；输入密码后还会显示“密码匹配 / 密码不匹配”。
    - 选择**中继**会自动填入中继地址；选择**直连设备**仅在状态栏显示可达信息，不会覆盖中继地址。
@@ -72,7 +72,7 @@ python lan_sync_relay.py --data-dir "C:\ProgramData\TVLanSync" --show-token
 
 ## 常见问题排查
 
-- **提示“密码不匹配”或返回 401**：检查 TV、手机与中继 `token.txt` 的密码是否一致（避免多余空格），可在中继端运行 `--show-token` 核对 `groupHash`，或在设置页点“扫描局域网服务”直接查看密码匹配状态。
+- **提示“密码不匹配”或返回 401**：检查 TV、手机与中继 `token.txt` 的密码是否一致（仅支持可打印 ASCII 字符，避免多余空格），可在中继端运行 `--show-token` 核对 `groupHash`，或在设置页点“扫描局域网服务”直接查看密码匹配状态。
 - **扫描不到服务 / 无法连接中继**：
   - 确认所有设备处于同一局域网，且路由器未开启 AP 隔离或访客网络隔离。
   - 在 Windows 网络设置中确认当前网络类型为**专用（Private）**，以便 `install-nssm.ps1` 创建的防火墙规则（`TCP 9979`、`UDP 9980`）生效。

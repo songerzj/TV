@@ -110,12 +110,18 @@ object LanSyncDialog {
 
         var scanning = false
         var syncing = false
+        var scanGeneration = 0L
 
         fun updateBusyUi() {
             progress.visibility = if (scanning || syncing) View.VISIBLE else View.GONE
             scanButton.isEnabled = !scanning && !syncing
-            dialog.getButton(AlertDialog.BUTTON_POSITIVE)?.isEnabled = !syncing
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE)?.isEnabled = !scanning && !syncing
             dialog.getButton(AlertDialog.BUTTON_NEUTRAL)?.isEnabled = !syncing
+        }
+
+        dialog.setOnDismissListener {
+            scanGeneration += 1L
+            scanning = false
         }
 
         fun saveForm(): LanSyncSettings.Options {
@@ -141,10 +147,12 @@ object LanSyncDialog {
 
         scanButton.setOnClickListener {
             if (scanning || syncing) return@setOnClickListener
+            val myScanGen = ++scanGeneration
             scanning = true
             updateBusyUi()
             status.setText(R.string.lan_sync_scanning)
             LanSyncManager.get().scanLan { nodes ->
+                if (myScanGen != scanGeneration) return@scanLan
                 scanning = false
                 if (!dialog.isShowing || !isContextAlive(context)) return@scanLan
                 updateBusyUi()
@@ -203,6 +211,11 @@ object LanSyncDialog {
         }
 
         dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener {
+            scanGeneration += 1L
+            if (scanning) {
+                scanning = false
+                updateBusyUi()
+            }
             try {
                 saveForm()
                 dialog.dismiss()
@@ -212,6 +225,8 @@ object LanSyncDialog {
         }
 
         dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+            if (scanning || syncing) return@setOnClickListener
+            scanGeneration += 1L
             val persisted = try {
                 saveForm()
             } catch (error: RuntimeException) {
@@ -253,24 +268,40 @@ object LanSyncDialog {
         running: Boolean,
         options: LanSyncSettings.Options,
         last: LanSyncSettings.LastStatus
+    ): String = formatStatusSummary(
+        running = running,
+        options = options,
+        last = last,
+        getString = { resId, args ->
+            if (args.isEmpty()) context.getString(resId) else context.getString(resId, *args)
+        },
+        formatTime = { timeMs -> DateFormat.format("MM-dd HH:mm", timeMs) }
+    )
+
+    internal fun formatStatusSummary(
+        running: Boolean,
+        options: LanSyncSettings.Options,
+        last: LanSyncSettings.LastStatus,
+        getString: (Int, Array<out Any>) -> String,
+        formatTime: (Long) -> CharSequence
     ): String {
-        if (running) return context.getString(R.string.lan_sync_running)
-        if (!options.enabled) return context.getString(R.string.lan_sync_status_off)
+        if (!options.enabled) return getString(R.string.lan_sync_status_off, emptyArray())
+        if (running) return getString(R.string.lan_sync_running, emptyArray())
         if (last.errorCode == LanSyncCoordinator.CODE_AUTH_MISMATCH ||
             last.errorCode == LanSyncCoordinator.CODE_UNAUTHORIZED
         ) {
-            return context.getString(R.string.lan_sync_status_auth_mismatch)
+            return getString(R.string.lan_sync_status_auth_mismatch, emptyArray())
         }
         if (last.timeMs > 0L) {
-            val formattedTime = DateFormat.format("MM-dd HH:mm", last.timeMs)
+            val formattedTime = formatTime(last.timeMs)
             if (last.mode.equals(LanSyncCoordinator.Mode.RELAY.name, ignoreCase = true)) {
-                return context.getString(R.string.lan_sync_status_relay_time, formattedTime)
+                return getString(R.string.lan_sync_status_relay_time, arrayOf(formattedTime))
             }
             if (last.mode.equals(LanSyncCoordinator.Mode.P2P.name, ignoreCase = true)) {
-                return context.getString(R.string.lan_sync_status_p2p_time, formattedTime)
+                return getString(R.string.lan_sync_status_p2p_time, arrayOf(formattedTime))
             }
         }
-        return context.getString(R.string.lan_sync_status_on)
+        return getString(R.string.lan_sync_status_on, emptyArray())
     }
 
     internal fun formatSyncResult(context: Context, result: LanSyncManager.SyncResult): String {
@@ -327,6 +358,7 @@ object LanSyncDialog {
         LanSyncCoordinator.CODE_NO_REACHABLE_TARGET -> R.string.lan_sync_no_target
         LanSyncManager.CODE_SYNC_BUSY -> R.string.lan_sync_busy
         LanSyncCoordinator.CODE_TOKEN_REQUIRED -> R.string.lan_sync_token_required
+        LanSyncSettings.CODE_INVALID_TOKEN -> R.string.lan_sync_invalid_token
         LanSyncManager.CODE_INVALID_RELAY_URL -> R.string.lan_sync_invalid_url
         LanSyncCoordinator.CODE_SYNC_NOT_ENABLED -> R.string.lan_sync_enable_first
         else -> R.string.lan_sync_error

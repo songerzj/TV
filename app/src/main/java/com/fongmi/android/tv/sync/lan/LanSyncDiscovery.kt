@@ -28,6 +28,7 @@ object LanSyncDiscovery {
     const val DEFAULT_PROBE_TIMEOUT_MS = 1500L
 
     private const val MAX_PACKET_BYTES = 4096
+    private const val RECEIVE_POLL_TIMEOUT_MS = 200L
     private const val RESPONDER_SO_TIMEOUT_MS = 250
     private const val STOP_JOIN_TIMEOUT_MS = 2000L
     private const val MAX_CONSECUTIVE_IO_ERRORS = 50
@@ -105,7 +106,7 @@ object LanSyncDiscovery {
                 while (!Thread.currentThread().isInterrupted) {
                     val remainingMs = TimeUnit.NANOSECONDS.toMillis(deadlineNs - System.nanoTime())
                     if (remainingMs <= 0L) break
-                    socket.soTimeout = remainingMs.coerceIn(1L, Int.MAX_VALUE.toLong()).toInt()
+                    socket.soTimeout = remainingMs.coerceIn(1L, RECEIVE_POLL_TIMEOUT_MS).toInt()
                     packet.length = buffer.size
                     try {
                         socket.receive(packet)
@@ -182,7 +183,7 @@ object LanSyncDiscovery {
                 while (!Thread.currentThread().isInterrupted) {
                     val remainingMs = TimeUnit.NANOSECONDS.toMillis(deadlineNs - System.nanoTime())
                     if (remainingMs <= 0L) break
-                    socket.soTimeout = remainingMs.coerceIn(1L, Int.MAX_VALUE.toLong()).toInt()
+                    socket.soTimeout = remainingMs.coerceIn(1L, RECEIVE_POLL_TIMEOUT_MS).toInt()
                     packet.length = buffer.size
                     try {
                         socket.receive(packet)

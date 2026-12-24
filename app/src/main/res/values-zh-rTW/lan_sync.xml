@@ -31,6 +31,7 @@
     <string name="lan_sync_finished">%1$s · 更新 %2$d，刪除 %3$d，略過 %4$d，推送 %5$d</string>
     <string name="lan_sync_enable_first">請先啟用區域網路增量歷史同步。</string>
     <string name="lan_sync_token_required">請填寫同步密碼。</string>
+    <string name="lan_sync_invalid_token">同步密碼僅支援可列印 ASCII 字元。</string>
     <string name="lan_sync_invalid_url">請輸入有效的區域網路 HTTP 中繼位址（如 http://192.168.1.10:9979）。</string>
     <string name="lan_sync_auth_error">同步密碼與目標服務不一致，請檢查密碼。</string>
     <string name="lan_sync_no_target">找不到可連線的區域網路中繼或直連裝置。</string>

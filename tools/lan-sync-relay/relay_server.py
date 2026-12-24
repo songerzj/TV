@@ -30,15 +30,15 @@ _TRANSIENT_UDP_ERRNOS = frozenset({errno.ECONNRESET, errno.EMSGSIZE, 10040, 1005
 _CLOSED_SOCKET_ERRNOS = frozenset({errno.EBADF, 10038})
 
 
-def _parse_strict_int(raw: str) -> int:
+def _parse_strict_int(raw: str, *, allow_sign: bool = True) -> int:
     text = raw.strip()
     if not text:
         raise ValueError("INVALID_INTEGER")
-    if text[0] in ("+", "-"):
+    if allow_sign and text[0] in ("+", "-"):
         digits = text[1:]
     else:
         digits = text
-    if not digits.isdigit():
+    if not digits or not (digits.isascii() and digits.isdigit()):
         raise ValueError("INVALID_INTEGER")
     return int(text)
 
@@ -122,11 +122,12 @@ class RelayRequestHandler(BaseHTTPRequestHandler):
             404: "NOT_FOUND",
             405: "METHOD_NOT_ALLOWED",
             414: "URI_TOO_LONG",
+            431: "REQUEST_HEADER_FIELDS_TOO_LARGE",
             501: "NOT_IMPLEMENTED",
             505: "HTTP_VERSION_NOT_SUPPORTED",
         }
         error_code = error_map.get(status_code, f"HTTP_{status_code}")
-        if status_code in (400, 414, 505):
+        if status_code in (400, 414, 431, 505):
             self.close_connection = True
             self._send_json(status_code, {"error": error_code}, {"Connection": "close"})
         else:
@@ -281,7 +282,7 @@ class RelayRequestHandler(BaseHTTPRequestHandler):
             self._send_json(400, {"error": "INVALID_CONTENT_LENGTH"})
             return
         try:
-            content_length = _parse_strict_int(length_headers[0])
+            content_length = _parse_strict_int(length_headers[0], allow_sign=False)
         except ValueError:
             self._send_json(400, {"error": "INVALID_CONTENT_LENGTH"})
             return

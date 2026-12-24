@@ -4,6 +4,7 @@ import com.fongmi.android.tv.bean.DiscoverMediaKey
 import com.fongmi.android.tv.sync.SyncDocument
 import com.github.catvod.utils.Json
 import com.google.gson.JsonObject
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 
 /** Validated LAN history sync record with strict 15-field parity against the Python relay. */
 class LanHistoryEntry(
@@ -149,6 +150,8 @@ class LanHistoryEntry(
                 OPTIONAL_STR_FIELDS
 
         private val MEDIA_REF_REGEX = Regex("tmdb:(?:movie|tv):[1-9][0-9]*")
+        private val SENSITIVE_QUERY_PARAM_REGEX =
+            Regex("(?i)(?:token|password|passwd|secret|auth|key|signature)")
 
         fun fromJson(obj: JsonObject): LanHistoryEntry {
             val kind = LanSyncJson.requireString(obj.get("kind"), "UNSUPPORTED_SYNC_KIND")
@@ -192,7 +195,12 @@ class LanHistoryEntry(
             }
             val authority = value.substring(authorityStart, authorityEnd)
             if (authority.isEmpty() || '@' in authority || authority.any { it.isWhitespace() }) return false
-            return SyncDocument.portableSubscription(value)
+            if (!SyncDocument.portableSubscription(value)) return false
+            val url = value.toHttpUrlOrNull() ?: return false
+            for (key in url.queryParameterNames) {
+                if (SENSITIVE_QUERY_PARAM_REGEX.containsMatchIn(key)) return false
+            }
+            return true
         }
 
         private fun isValidScope(scope: String): Boolean =

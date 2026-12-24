@@ -83,6 +83,230 @@ class LanSyncSchedulePolicyTest {
     }
 
     @Test
+    fun backwardWallClockJumpClearsBackoffAndRelayCooldownImmediately() {
+        val policy = LanSyncSchedulePolicy()
+        policy.recordFailure(1_000_000L)
+        policy.markRelayUnreachable(1_000_000L)
+        assertFalse(policy.canAutoSync(1_005_000L))
+        assertTrue(policy.isRelayInCooldown(1_005_000L))
+
+        // Wall clock jumps backward (e.g. NTP adjustment).
+        assertTrue(policy.canAutoSync(999_000L))
+        assertFalse(policy.isRelayInCooldown(999_000L))
+
+        // Both stay cleared even when time advances slightly back toward the old timestamp.
+        assertTrue(policy.canAutoSync(1_002_000L))
+        assertFalse(policy.isRelayInCooldown(1_002_000L))
+    }
+
+    @Test
+    fun supersededSyncDoesNotStompStatusCachedRelayOrBackoffAfterSettingsChanged() {
+        val now = AtomicLong(500_000L)
+        val relayUrl = "http://192.168.1.50:9979"
+        val relay = FakeRemoteNode("node-relay", "Home-PC", LanSyncCoordinator.ROLE_RELAY, testToken)
+        val cachedRelay = AtomicReference("")
+        val recordedSuccess = AtomicReference<LanSyncCoordinator.SyncOutcome?>()
+        val recordedErrors = CopyOnWriteArrayList<String>()
+        val policy = LanSyncSchedulePolicy()
+        val localStore = InMemoryLocalStore().apply {
+            put(sampleEntry("site@@@superseded", rev = 2000L, position = 100L, device = "node-tv"))
+        }
+        val journal = InMemoryJournalStore()
+        val managerRef = AtomicReference<LanSyncManager>()
+
+        // Case A: Superseded manual sync finishes cleanly on the wire after onSettingsChanged() fired mid-flight.
+        val managerA = createManager(
+            options = LanSyncSettings.Options(enabled = true, relayUrl = "", token = testToken),
+            nodeId = "node-tv",
+            cachedRelayProvider = { cachedRelay.get() },
+            updateCachedRelay = { cachedRelay.set(it) },
+            recordSuccess = { outcome, _ -> recordedSuccess.set(outcome) },
+            recordError = { code, _ -> recordedErrors.add(code) },
+            localStore = localStore,
+            journal = journal,
+            scanner = { _, _, _ ->
+                listOf(
+                    LanSyncDiscovery.DiscoveredNode(
+                        baseUrl = relayUrl,
+                        nodeId = "node-relay",
+                        role = LanSyncCoordinator.ROLE_RELAY,
+                        name = "Home-PC",
+                        deviceType = "relay",
+                        authRequired = true,
+                        groupHash = testGroupHash,
+                        seenAtMs = now.get()
+                    )
+                )
+            },
+            clientFactory = { _, _ ->
+                object : LanSyncCoordinator.RemoteClient {
+                    override fun info(baseUrl: String): LanSyncProtocol.NodeInfo = relay.info()
+
+                    override fun pull(baseUrl: String, since: Long, limit: Int, token: String): LanSyncProtocol.ChangesPage =
+                        relay.pull(since, limit, token)
+
+                    override fun push(
+                        baseUrl: String,
+                        request: LanSyncProtocol.PushRequest,
+                        token: String
+                    ): LanSyncProtocol.PushResponse {
+                        val response = relay.push(request, token)
+                        // Simulate settings changing right as the final HTTP push returns a valid outcome.
+                        managerRef.get().onSettingsChanged()
+                        Thread.interrupted()
+                        return response
+                    }
+                }
+            },
+            clock = { now.get() },
+            policy = policy
+        )
+        managerRef.set(managerA)
+
+        val latchA = CountDownLatch(1)
+        val resultA = AtomicReference<LanSyncManager.SyncResult?>()
+        managerA.syncNow { res ->
+            resultA.set(res)
+            latchA.countDown()
+        }
+        assertTrue(latchA.await(5, TimeUnit.SECONDS))
+        assertNotNull(resultA.get())
+        assertFalse(resultA.get()!!.success)
+        assertEquals(LanSyncCoordinator.CODE_SYNC_CANCELED, resultA.get()!!.errorCode)
+        assertNull("Superseded run must not record success status", recordedSuccess.get())
+        assertEquals("Superseded run must not write cachedRelayUrl", "", cachedRelay.get())
+        assertTrue("Superseded run must not record error status", recordedErrors.isEmpty())
+
+        // Case B: Superseded auto sync fails after onSettingsChanged() -> must not record error or backoff/cooldown.
+        val managerBRef = AtomicReference<LanSyncManager>()
+        val failLatch = CountDownLatch(1)
+        val managerB = createManager(
+            options = LanSyncSettings.Options(enabled = true, relayUrl = relayUrl, token = testToken, allowP2pFallback = false),
+            nodeId = "node-tv",
+            recordError = { code, _ -> recordedErrors.add(code) },
+            localStore = InMemoryLocalStore(),
+            journal = InMemoryJournalStore(),
+            clientFactory = { _, _ ->
+                object : LanSyncCoordinator.RemoteClient {
+                    override fun info(baseUrl: String): LanSyncProtocol.NodeInfo {
+                        managerBRef.get().onSettingsChanged()
+                        failLatch.countDown()
+                        throw LanSyncCoordinator.Failure(LanSyncCoordinator.CODE_AUTH_MISMATCH)
+                    }
+
+                    override fun pull(baseUrl: String, since: Long, limit: Int, token: String) =
+                        throw AssertionError("unexpected pull")
+
+                    override fun push(baseUrl: String, request: LanSyncProtocol.PushRequest, token: String) =
+                        throw AssertionError("unexpected push")
+                }
+            },
+            clock = { now.get() },
+            policy = policy
+        )
+        managerBRef.set(managerB)
+
+        managerB.onAppForeground()
+        assertTrue(failLatch.await(5, TimeUnit.SECONDS))
+        // Wait for worker to finish unwinding.
+        val waitUntil = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+        while (managerB.isRunning() && System.nanoTime() < waitUntil) {
+            Thread.sleep(10)
+        }
+        assertFalse(managerB.isRunning())
+        assertTrue("Superseded failed auto sync must not record error", recordedErrors.isEmpty())
+        assertTrue("Superseded failed auto sync must not arm backoff", policy.canAutoSync(now.get() + 1000L))
+        assertFalse("Superseded failed auto sync must not arm relay cooldown", policy.isRelayInCooldown(now.get() + 1000L))
+    }
+
+    @Test
+    fun syncNowImmediatelyAfterSettingsChangedQueuesCleanlyInsteadOfSyncBusy() {
+        val now = AtomicLong(600_000L)
+        val oldRelayUrl = "http://192.168.1.10:9979"
+        val newRelayUrl = "http://192.168.1.20:9979"
+        val newRelay = FakeRemoteNode("node-new-relay", "New-PC", LanSyncCoordinator.ROLE_RELAY, testToken)
+        val optionsRef = AtomicReference(
+            LanSyncSettings.Options(enabled = true, relayUrl = oldRelayUrl, token = testToken)
+        )
+        val enteredOldRun = CountDownLatch(1)
+        val releaseOldRun = CountDownLatch(1)
+
+        val manager = createManager(
+            optionsProvider = { optionsRef.get() },
+            nodeId = "node-tv",
+            localStore = InMemoryLocalStore(),
+            journal = InMemoryJournalStore(),
+            clientFactory = { _, _ ->
+                object : LanSyncCoordinator.RemoteClient {
+                    override fun info(baseUrl: String): LanSyncProtocol.NodeInfo {
+                        if (baseUrl == oldRelayUrl) {
+                            enteredOldRun.countDown()
+                            // Stay blocked unwinding even after interruption until test releases.
+                            var released = false
+                            while (!released) {
+                                released = try {
+                                    releaseOldRun.await(20, TimeUnit.MILLISECONDS)
+                                } catch (_: InterruptedException) {
+                                    false
+                                }
+                            }
+                            throw IOException("old relay aborted")
+                        }
+                        return newRelay.info()
+                    }
+
+                    override fun pull(baseUrl: String, since: Long, limit: Int, token: String) =
+                        newRelay.pull(since, limit, token)
+
+                    override fun push(baseUrl: String, request: LanSyncProtocol.PushRequest, token: String) =
+                        newRelay.push(request, token)
+                }
+            },
+            clock = { now.get() }
+        )
+
+        val firstDone = CountDownLatch(1)
+        val firstResult = AtomicReference<LanSyncManager.SyncResult?>()
+        manager.syncNow { res ->
+            firstResult.set(res)
+            firstDone.countDown()
+        }
+        assertTrue(enteredOldRun.await(5, TimeUnit.SECONDS))
+        assertTrue(manager.isRunning())
+
+        // User edits settings and immediately hits "Sync now" while the canceled run is still unwinding.
+        optionsRef.set(LanSyncSettings.Options(enabled = true, relayUrl = newRelayUrl, token = testToken))
+        manager.onSettingsChanged()
+
+        val secondDone = CountDownLatch(1)
+        val secondResult = AtomicReference<LanSyncManager.SyncResult?>()
+        manager.syncNow { res ->
+            secondResult.set(res)
+            secondDone.countDown()
+        }
+        assertTrue("running must stay true while queued run is pending", manager.isRunning())
+        assertNull("second sync must be queued, not synchronously rejected as SYNC_BUSY", secondResult.get())
+
+        // A third syncNow while the live second run is queued/active MUST still reject with SYNC_BUSY.
+        val thirdResult = AtomicReference<LanSyncManager.SyncResult?>()
+        manager.syncNow { res -> thirdResult.set(res) }
+        assertNotNull(thirdResult.get())
+        assertFalse(thirdResult.get()!!.success)
+        assertEquals(LanSyncManager.CODE_SYNC_BUSY, thirdResult.get()!!.errorCode)
+
+        // Unblock the old run; it must cancel cleanly and allow the queued manual sync to succeed.
+        releaseOldRun.countDown()
+        assertTrue(firstDone.await(5, TimeUnit.SECONDS))
+        assertTrue(secondDone.await(5, TimeUnit.SECONDS))
+        assertFalse(firstResult.get()!!.success)
+        assertEquals(LanSyncCoordinator.CODE_SYNC_CANCELED, firstResult.get()!!.errorCode)
+        assertTrue(secondResult.get()!!.success)
+        assertEquals(LanSyncCoordinator.Mode.RELAY, secondResult.get()!!.mode)
+        assertEquals("New-PC", secondResult.get()!!.targetName)
+        assertFalse(manager.isRunning())
+    }
+
+    @Test
     fun autoSyncSkipsSilentlyOnCellularWithoutBackoffOrErrorStatus() {
         val now = AtomicLong(100_000L)
         val errorCodes = CopyOnWriteArrayList<String>()

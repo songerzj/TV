@@ -571,4 +571,22 @@ class LanSyncProtocolTest {
         assertEquals(countBefore, withoutTombstones.changes.size)
         assertTrue(withoutTombstones.observed.isEmpty())
     }
+
+    @Test
+    fun isPortableVodPicRejectsEncodedNewlinesInSensitiveQueryParameterNames() {
+        assertTrue(LanHistoryEntry.isPortableVodPic("https://example.com/poster.jpg?w=300&fmt=webp"))
+        for (badUrl in listOf(
+            "https://example.com/poster.jpg?foo%0Atoken=secret",
+            "https://example.com/poster.jpg?x%0AAPI_KEY=123",
+            "https://example.com/poster.jpg?a%0D%0Apassword=pw",
+            "https://example.com/poster.jpg?prefix%0Asignature=sig"
+        )) {
+            assertFalse(badUrl, LanHistoryEntry.isPortableVodPic(badUrl))
+            val scope = SyncDocument.scope(0, "https://example.com/sub.json")
+            val obj = historyJson("剧", 100L, 10L, 100L).apply { addProperty("vodPic", badUrl) }
+            assertThrows(badUrl, IllegalArgumentException::class.java) {
+                LanHistoryEntry(scope, "s@@@pic", 1L, "d1", false, obj)
+            }
+        }
+    }
 }

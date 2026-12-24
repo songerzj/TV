@@ -91,6 +91,7 @@ def format_startup_lines(
     port: int,
     discover_port: int,
     token_from_override: bool,
+    requested_discover_port: int | None = None,
 ) -> list[str]:
     lines = [
         f"TV LAN History Sync Relay starting (name={name}, nodeId={store.node_id}, epoch={store.epoch}, latestSeq={store.latest_seq})",
@@ -99,6 +100,8 @@ def format_startup_lines(
     ]
     if discover_port > 0:
         lines.append(f"UDP discovery listening on :{discover_port}")
+    elif requested_discover_port is not None and requested_discover_port > 0:
+        lines.append(f"UDP discovery unavailable (failed to bind :{requested_discover_port}; HTTP-only)")
     else:
         lines.append("UDP discovery disabled (--discover-port 0)")
     if token_from_override:
@@ -141,6 +144,7 @@ def main(argv: list[str] | None = None) -> int:
 
     server = RelayHttpServer((args.host, args.port), store, name=args.name, log_fn=_log)
     actual_http_port = server.server_address[1]
+    effective_name = server.relay_name
 
     udp: DiscoveryResponder | None = None
     actual_discover_port = 0
@@ -148,7 +152,7 @@ def main(argv: list[str] | None = None) -> int:
         udp = DiscoveryResponder(
             discover_port=args.discover_port,
             store=store,
-            name=args.name,
+            name=effective_name,
             http_port=actual_http_port,
             bind_host=args.host if ":" in args.host else "0.0.0.0",
             log_fn=_log,
@@ -162,11 +166,12 @@ def main(argv: list[str] | None = None) -> int:
 
     for line in format_startup_lines(
         store=store,
-        name=args.name,
+        name=effective_name,
         host=args.host,
         port=actual_http_port,
         discover_port=actual_discover_port,
         token_from_override=token_override is not None,
+        requested_discover_port=args.discover_port,
     ):
         _log(line)
 

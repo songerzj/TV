@@ -32,6 +32,8 @@ object LanSyncSettings {
     private const val KEY_LAST_SKIPPED = "last_skipped"
     private const val KEY_LAST_ERROR = "last_error"
 
+    const val CODE_INVALID_TOKEN = "INVALID_TOKEN"
+
     private const val MAX_NODE_ID_LENGTH = 128
 
     data class Options(
@@ -40,10 +42,10 @@ object LanSyncSettings {
         val token: String = "",
         val allowP2pFallback: Boolean = true
     ) {
-        /** Returns true when LAN sync is enabled with a non-blank token and a valid (or blank) LAN relay URL. */
+        /** Returns true when LAN sync is enabled with a valid ASCII token and a valid (or blank) LAN relay URL. */
         fun isValid(): Boolean {
             if (!enabled) return false
-            if (token.trim().isEmpty()) return false
+            if (!isValidToken(token)) return false
             return try {
                 normalizeRelayUrl(relayUrl)
                 true
@@ -61,6 +63,11 @@ object LanSyncSettings {
                 relayUrl.trim()
             }
             return SyncDocument.hash("$enabled\u0000$canonicalRelay\u0000${token.trim()}\u0000$allowP2pFallback")
+        }
+
+        override fun toString(): String {
+            val maskedToken = if (token.isBlank()) "<empty>" else "***"
+            return "Options(enabled=$enabled, relayUrl=$relayUrl, token=$maskedToken, allowP2pFallback=$allowP2pFallback)"
         }
     }
 
@@ -84,6 +91,13 @@ object LanSyncSettings {
 
     private fun webdavPreferences(): SharedPreferences =
         App.get().getSharedPreferences(WEBDAV_PREFS_NAME, Context.MODE_PRIVATE)
+
+    @JvmStatic
+    fun isValidToken(raw: String?): Boolean {
+        val trimmed = raw?.trim().orEmpty()
+        if (trimmed.isEmpty()) return false
+        return trimmed.all { it in ' '..'~' }
+    }
 
     @JvmStatic
     fun normalizeRelayUrl(raw: String?): String {
@@ -195,6 +209,9 @@ object LanSyncSettings {
         if (options.enabled && trimmedToken.isEmpty()) {
             throw IllegalArgumentException("TOKEN_REQUIRED")
         }
+        if (trimmedToken.isNotEmpty() && !isValidToken(trimmedToken)) {
+            throw IllegalArgumentException(CODE_INVALID_TOKEN)
+        }
         val normalizedRelayUrl = normalizeRelayUrl(options.relayUrl)
         val previous = readOptions(prefs)
         val nextGroupHash = LanSyncProtocol.groupHash(trimmedToken)
@@ -203,10 +220,10 @@ object LanSyncSettings {
             putString(KEY_RELAY_URL, normalizedRelayUrl)
             putString(KEY_TOKEN, trimmedToken)
             putBoolean(KEY_ALLOW_P2P_FALLBACK, options.allowP2pFallback)
-            if (previous.groupHash() != nextGroupHash) {
+            if (previous.groupHash() != nextGroupHash || previous.relayUrl != normalizedRelayUrl) {
                 remove(KEY_CACHED_RELAY_URL)
                 removeStatusKeys(this)
-            } else if (previous.relayUrl != normalizedRelayUrl || (!options.enabled && previous.enabled)) {
+            } else if (!options.enabled && previous.enabled) {
                 removeStatusKeys(this)
             }
         }
@@ -219,7 +236,9 @@ object LanSyncSettings {
         }
         val webdavDevice = webdavPrefs.getString(KEY_WEBDAV_DEVICE, "").orEmpty().trim()
         if (webdavDevice.isNotEmpty() && webdavDevice.length <= MAX_NODE_ID_LENGTH) {
-            lanPrefs.edit { putString(KEY_NODE_ID, webdavDevice) }
+            commitOrThrow(lanPrefs, "DEVICE_ID_SAVE_FAILED") {
+                putString(KEY_NODE_ID, webdavDevice)
+            }
             return webdavDevice
         }
         val generated = UUID.randomUUID().toString()

@@ -31,8 +31,10 @@ import java.util.concurrent.atomic.AtomicLong
 class LanSyncSchedulePolicy {
     private var lastPlaybackTickMs: Long = Long.MIN_VALUE
     private var lastForegroundTriggerMs: Long = Long.MIN_VALUE
+    private var relayCooldownSetAtMs: Long = Long.MIN_VALUE
     private var relayCooldownUntilMs: Long = 0L
     private var consecutiveFailures: Int = 0
+    private var backoffSetAtMs: Long = Long.MIN_VALUE
     private var backoffUntilMs: Long = 0L
 
     fun exitDebounceMs(): Long = EXIT_DEBOUNCE_MS
@@ -70,13 +72,26 @@ class LanSyncSchedulePolicy {
     }
 
     @Synchronized
-    fun canAutoSync(nowMs: Long): Boolean = backoffUntilMs == 0L || nowMs >= backoffUntilMs
+    fun canAutoSync(nowMs: Long): Boolean {
+        if (backoffUntilMs == 0L) return true
+        if (backoffSetAtMs != Long.MIN_VALUE && nowMs < backoffSetAtMs) {
+            resetBackoff()
+            return true
+        }
+        if (nowMs >= backoffUntilMs) return true
+        if (backoffUntilMs - nowMs > MAX_BACKOFF_MS) {
+            resetBackoff()
+            return true
+        }
+        return false
+    }
 
     @Synchronized
     fun recordFailure(nowMs: Long): Long {
         val index = consecutiveFailures.coerceAtMost(BACKOFF_STEPS_MS.lastIndex)
         val delay = BACKOFF_STEPS_MS[index]
         consecutiveFailures = (consecutiveFailures + 1).coerceAtMost(BACKOFF_STEPS_MS.size)
+        backoffSetAtMs = nowMs
         backoffUntilMs = nowMs + delay
         return delay
     }
@@ -89,29 +104,48 @@ class LanSyncSchedulePolicy {
     @Synchronized
     fun resetBackoff() {
         consecutiveFailures = 0
+        backoffSetAtMs = Long.MIN_VALUE
         backoffUntilMs = 0L
     }
 
     @Synchronized
     fun markRelayUnreachable(nowMs: Long) {
+        relayCooldownSetAtMs = nowMs
         relayCooldownUntilMs = nowMs + RELAY_COOLDOWN_MS
     }
 
     @Synchronized
     fun clearRelayCooldown() {
+        relayCooldownSetAtMs = Long.MIN_VALUE
         relayCooldownUntilMs = 0L
     }
 
     @Synchronized
-    fun isRelayInCooldown(nowMs: Long): Boolean =
-        relayCooldownUntilMs > 0L && nowMs < relayCooldownUntilMs
+    fun isRelayInCooldown(nowMs: Long): Boolean {
+        if (relayCooldownUntilMs <= 0L) return false
+        if (relayCooldownSetAtMs != Long.MIN_VALUE && nowMs < relayCooldownSetAtMs) {
+            clearRelayCooldown()
+            return false
+        }
+        if (nowMs >= relayCooldownUntilMs) {
+            clearRelayCooldown()
+            return false
+        }
+        if (relayCooldownUntilMs - nowMs > RELAY_COOLDOWN_MS) {
+            clearRelayCooldown()
+            return false
+        }
+        return true
+    }
 
     @Synchronized
     fun resetAll() {
         lastPlaybackTickMs = Long.MIN_VALUE
         lastForegroundTriggerMs = Long.MIN_VALUE
+        relayCooldownSetAtMs = Long.MIN_VALUE
         relayCooldownUntilMs = 0L
         consecutiveFailures = 0
+        backoffSetAtMs = Long.MIN_VALUE
         backoffUntilMs = 0L
     }
 
@@ -130,6 +164,7 @@ class LanSyncSchedulePolicy {
             120_000L,
             300_000L
         )
+        private val MAX_BACKOFF_MS = BACKOFF_STEPS_MS.last()
     }
 }
 
@@ -206,6 +241,8 @@ class LanSyncManager internal constructor(
     private var activeTransport: LanSyncTransport? = null
 
     private var activeWorkerThread: Thread? = null
+    private var queuedOrActiveRuns: Int = 0
+    private var activeRunGeneration: Long = -1L
     private var scheduleGeneration: Long = 0L
     private var scheduledAutoCancel: (() -> Unit)? = null
     private var responder: ResponderHandle? = null
@@ -249,13 +286,13 @@ class LanSyncManager internal constructor(
         }
 
         override fun info(): LanSyncProtocol.NodeInfo {
-            val options = safeOptions()
-            if (!options.isValid()) throw IllegalStateException("DISABLED")
+            if (!safeOptions().isValid()) throw IllegalStateException("DISABLED")
             val selfNodeId = safeNodeId()
             if (selfNodeId.isEmpty()) throw IllegalStateException("DISABLED")
-            val state = synchronized(journalLock) {
-                if (!safeOptions().isValid()) throw IllegalStateException("DISABLED")
-                observeLocalIntoJournalLocked(selfNodeId, clock())
+            val (currentOptions, state) = synchronized(journalLock) {
+                val opts = safeOptions()
+                if (!opts.isValid()) throw IllegalStateException("DISABLED")
+                opts to observeLocalIntoJournalLocked(selfNodeId, clock())
             }
             return LanSyncProtocol.NodeInfo(
                 protocol = LanSyncProtocol.PROTOCOL,
@@ -266,7 +303,7 @@ class LanSyncManager internal constructor(
                 epoch = state.epoch,
                 latestSeq = state.latestSeq,
                 authRequired = true,
-                groupHash = options.groupHash()
+                groupHash = currentOptions.groupHash()
             )
         }
 
@@ -428,12 +465,26 @@ class LanSyncManager internal constructor(
             deliver(callback, errorResult(LanSyncCoordinator.CODE_TOKEN_REQUIRED))
             return
         }
+        if (!LanSyncSettings.isValidToken(options.token)) {
+            deliver(callback, errorResult(LanSyncSettings.CODE_INVALID_TOKEN))
+            return
+        }
         if (!options.isValid()) {
             deliver(callback, errorResult(CODE_INVALID_RELAY_URL))
             return
         }
-        val generation = cancelGeneration.get()
-        if (!running.compareAndSet(false, true)) {
+        val generation: Long? = synchronized(runLock) {
+            val currentGen = cancelGeneration.get()
+            if (queuedOrActiveRuns > 0 && activeRunGeneration == currentGen) {
+                null
+            } else {
+                queuedOrActiveRuns += 1
+                activeRunGeneration = currentGen
+                running.set(true)
+                currentGen
+            }
+        }
+        if (generation == null) {
             deliver(callback, errorResult(CODE_SYNC_BUSY))
             return
         }
@@ -504,11 +555,19 @@ class LanSyncManager internal constructor(
         val now = clock()
         if (!policy.canAutoSync(now)) return
         if (!isLanConnected()) return
-        val generation = cancelGeneration.get()
-        if (!running.compareAndSet(false, true)) {
-            pendingAutoSync.set(true)
-            return
+        val generation: Long? = synchronized(runLock) {
+            val currentGen = cancelGeneration.get()
+            if (queuedOrActiveRuns > 0 && activeRunGeneration == currentGen) {
+                pendingAutoSync.set(true)
+                null
+            } else {
+                queuedOrActiveRuns += 1
+                activeRunGeneration = currentGen
+                running.set(true)
+                currentGen
+            }
         }
+        if (generation == null) return
         submitSync(manual = false, generation = generation, callback = null)
     }
 
@@ -519,8 +578,19 @@ class LanSyncManager internal constructor(
     ) {
         // Use execute() (not submit()/Future.cancel) so runSyncTask always executes its finally block
         // to release running and deliver CODE_SYNC_CANCELED even if canceled while queued.
-        worker.execute {
-            runSyncTask(manual, generation, callback)
+        try {
+            worker.execute {
+                runSyncTask(manual, generation, callback)
+            }
+        } catch (e: RuntimeException) {
+            synchronized(runLock) {
+                queuedOrActiveRuns = (queuedOrActiveRuns - 1).coerceAtLeast(0)
+                if (queuedOrActiveRuns == 0) {
+                    activeRunGeneration = -1L
+                    running.set(false)
+                }
+            }
+            throw e
         }
     }
 
@@ -543,58 +613,89 @@ class LanSyncManager internal constructor(
             checkNotCanceled(generation)
             val outcome = executeSync(manual, generation)
             if (outcome != null) {
-                val finishedAt = clock()
-                recordSuccess(outcome, finishedAt)
-                policy.recordSuccess()
                 notifyHistory = outcome.updated + outcome.deleted > 0
-                result = SyncResult(
-                    success = true,
-                    mode = outcome.mode,
-                    targetName = outcome.targetName,
-                    updated = outcome.updated,
-                    deleted = outcome.deleted,
-                    skipped = outcome.skipped,
-                    pushed = outcome.pushed,
-                    errorCode = ""
-                )
+                val superseded = synchronized(runLock) {
+                    if (generation != cancelGeneration.get()) {
+                        true
+                    } else {
+                        val finishedAt = clock()
+                        recordSuccess(outcome, finishedAt)
+                        policy.recordSuccess()
+                        false
+                    }
+                }
+                result = if (superseded) {
+                    errorResult(LanSyncCoordinator.CODE_SYNC_CANCELED)
+                } else {
+                    SyncResult(
+                        success = true,
+                        mode = outcome.mode,
+                        targetName = outcome.targetName,
+                        updated = outcome.updated,
+                        deleted = outcome.deleted,
+                        skipped = outcome.skipped,
+                        pushed = outcome.pushed,
+                        errorCode = ""
+                    )
+                }
             }
         } catch (failure: LanSyncCoordinator.Failure) {
-            if (failure.code == LanSyncCoordinator.CODE_SYNC_CANCELED) {
-                result = errorResult(LanSyncCoordinator.CODE_SYNC_CANCELED)
-            } else {
-                val finishedAt = clock()
-                if (failure.code != LanSyncCoordinator.CODE_SYNC_NOT_ENABLED &&
-                    failure.code != LanSyncCoordinator.CODE_TOKEN_REQUIRED
-                ) {
-                    recordError(failure.code, finishedAt)
-                    if (!manual) policy.recordFailure(finishedAt)
+            val isCanceled = synchronized(runLock) {
+                if (failure.code == LanSyncCoordinator.CODE_SYNC_CANCELED || generation != cancelGeneration.get()) {
+                    true
+                } else {
+                    val finishedAt = clock()
+                    if (failure.code != LanSyncCoordinator.CODE_SYNC_NOT_ENABLED &&
+                        failure.code != LanSyncCoordinator.CODE_TOKEN_REQUIRED &&
+                        failure.code != LanSyncSettings.CODE_INVALID_TOKEN
+                    ) {
+                        recordError(failure.code, finishedAt)
+                        if (!manual) policy.recordFailure(finishedAt)
+                    }
+                    false
                 }
-                result = errorResult(failure.code)
             }
+            result = errorResult(if (isCanceled) LanSyncCoordinator.CODE_SYNC_CANCELED else failure.code)
         } catch (_: IOException) {
-            if (generation != cancelGeneration.get() || Thread.currentThread().isInterrupted) {
-                result = errorResult(LanSyncCoordinator.CODE_SYNC_CANCELED)
-            } else {
-                val finishedAt = clock()
-                recordError(CODE_NETWORK_ERROR, finishedAt)
-                if (!manual) policy.recordFailure(finishedAt)
-                result = errorResult(CODE_NETWORK_ERROR)
+            val isCanceled = synchronized(runLock) {
+                if (generation != cancelGeneration.get() || Thread.currentThread().isInterrupted) {
+                    true
+                } else {
+                    val finishedAt = clock()
+                    recordError(CODE_NETWORK_ERROR, finishedAt)
+                    if (!manual) policy.recordFailure(finishedAt)
+                    false
+                }
             }
+            result = errorResult(if (isCanceled) LanSyncCoordinator.CODE_SYNC_CANCELED else CODE_NETWORK_ERROR)
         } catch (_: RuntimeException) {
-            val finishedAt = clock()
-            recordError(LanSyncCoordinator.CODE_LOCAL_STORE_ERROR, finishedAt)
-            if (!manual) policy.recordFailure(finishedAt)
-            result = errorResult(LanSyncCoordinator.CODE_LOCAL_STORE_ERROR)
+            val isCanceled = synchronized(runLock) {
+                if (generation != cancelGeneration.get()) {
+                    true
+                } else {
+                    val finishedAt = clock()
+                    recordError(LanSyncCoordinator.CODE_LOCAL_STORE_ERROR, finishedAt)
+                    if (!manual) policy.recordFailure(finishedAt)
+                    false
+                }
+            }
+            result = errorResult(
+                if (isCanceled) LanSyncCoordinator.CODE_SYNC_CANCELED else LanSyncCoordinator.CODE_LOCAL_STORE_ERROR
+            )
         } finally {
             activeTransport = null
             synchronized(runLock) {
                 activeWorkerThread = null
+                queuedOrActiveRuns = (queuedOrActiveRuns - 1).coerceAtLeast(0)
+                if (queuedOrActiveRuns == 0) {
+                    activeRunGeneration = -1L
+                    running.set(false)
+                }
             }
             synchronized(journalLock) {
                 activeSession = null
             }
             Thread.interrupted()
-            running.set(false)
         }
 
         if (notifyHistory) {
@@ -603,7 +704,7 @@ class LanSyncManager internal constructor(
         if (callback != null && result != null) {
             deliver(callback, result)
         }
-        if (pendingAutoSync.compareAndSet(true, false) && generation == cancelGeneration.get()) {
+        if (generation == cancelGeneration.get() && pendingAutoSync.compareAndSet(true, false)) {
             dispatchAutoSync()
         }
     }
@@ -617,6 +718,10 @@ class LanSyncManager internal constructor(
         }
         if (options.token.isBlank()) {
             if (manual) throw LanSyncCoordinator.Failure(LanSyncCoordinator.CODE_TOKEN_REQUIRED)
+            return null
+        }
+        if (!LanSyncSettings.isValidToken(options.token)) {
+            if (manual) throw LanSyncCoordinator.Failure(LanSyncSettings.CODE_INVALID_TOKEN)
             return null
         }
         if (!options.isValid()) {
@@ -654,6 +759,7 @@ class LanSyncManager internal constructor(
             checkNotCanceled(generation)
             val found = scanner(selfNodeId, expectedGroupHash, AUTO_SCAN_TIMEOUT_MS)
             scannedThisPass = true
+            checkNotCanceled(generation)
             recordDiscoveredNodes(found, selfNodeId, clock())
         }
 
@@ -694,9 +800,13 @@ class LanSyncManager internal constructor(
         fun finishRelayHit(hit: Pair<LanSyncCoordinator.SyncOutcome, String>): LanSyncCoordinator.SyncOutcome {
             val (outcome, winningUrl) = hit
             if (outcome.mode == LanSyncCoordinator.Mode.RELAY) {
-                policy.clearRelayCooldown()
-                if ((configuredRelay.isEmpty() || winningUrl != configuredRelay) && winningUrl != cachedRelay) {
-                    safeUpdateCachedRelay(winningUrl)
+                synchronized(runLock) {
+                    if (generation == cancelGeneration.get()) {
+                        policy.clearRelayCooldown()
+                        if ((configuredRelay.isEmpty() || winningUrl != configuredRelay) && winningUrl != cachedRelay) {
+                            safeUpdateCachedRelay(winningUrl)
+                        }
+                    }
                 }
             }
             return outcome
@@ -755,7 +865,11 @@ class LanSyncManager internal constructor(
             }
 
             if (relayAttempted && relayUnreachable) {
-                policy.markRelayUnreachable(clock())
+                synchronized(runLock) {
+                    if (generation == cancelGeneration.get()) {
+                        policy.markRelayUnreachable(clock())
+                    }
+                }
             }
         }
 
@@ -1296,6 +1410,7 @@ class LanSyncManager internal constructor(
             code == LanSyncCoordinator.CODE_UNAUTHORIZED ||
             code == LanSyncCoordinator.CODE_SYNC_CANCELED ||
             code == LanSyncCoordinator.CODE_TOKEN_REQUIRED ||
+            code == LanSyncSettings.CODE_INVALID_TOKEN ||
             code == LanSyncCoordinator.CODE_LOCAL_STORE_ERROR
 
     private fun checkNotCanceled(generation: Long) {

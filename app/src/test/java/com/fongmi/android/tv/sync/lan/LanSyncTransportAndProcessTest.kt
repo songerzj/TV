@@ -864,6 +864,47 @@ class LanSyncTransportAndProcessTest {
         assertEquals(listOf("127.0.0.1", "255.255.255.255"), sentHosts)
     }
 
+    @Test
+    fun discoveryScanTargetsUnwindsPromptlyOnThreadInterrupt() {
+        val observedTimeouts = ArrayList<Int>()
+        val started = java.util.concurrent.CountDownLatch(1)
+        val done = java.util.concurrent.CountDownLatch(1)
+        val worker = Thread {
+            try {
+                LanSyncDiscovery.scanTargets(
+                    targets = listOf(InetAddress.getByName("127.0.0.1")),
+                    selfNodeId = "node-self",
+                    groupHash = testGroupHash,
+                    timeoutMs = 5_000L,
+                    port = LanSyncProtocol.DEFAULT_DISCOVERY_PORT,
+                    socketFactory = {
+                        object : DatagramSocket(0, InetAddress.getByName("127.0.0.1")) {
+                            override fun send(p: DatagramPacket) {
+                                started.countDown()
+                            }
+
+                            override fun setSoTimeout(timeout: Int) {
+                                observedTimeouts.add(timeout)
+                                super.setSoTimeout(timeout)
+                            }
+                        }
+                    }
+                )
+            } finally {
+                done.countDown()
+            }
+        }
+        worker.start()
+        assertTrue(started.await(2, TimeUnit.SECONDS))
+        val interruptStartNs = System.nanoTime()
+        worker.interrupt()
+        assertTrue("scanTargets should exit promptly after interrupt", done.await(1500, TimeUnit.MILLISECONDS))
+        val elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - interruptStartNs)
+        assertTrue("elapsed=$elapsedMs ms should be well below 5000ms scan timeout", elapsedMs < 1000L)
+        assertTrue(observedTimeouts.isNotEmpty())
+        assertTrue("socket timeouts must be capped <= 200ms: $observedTimeouts", observedTimeouts.all { it in 1..200 })
+    }
+
     private class InMemoryHandler(
         private val nodeId: String,
         private val name: String,

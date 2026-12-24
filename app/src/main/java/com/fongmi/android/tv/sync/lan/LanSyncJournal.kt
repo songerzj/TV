@@ -371,7 +371,7 @@ object LanSyncJournal {
 
         override fun write(state: State) {
             val parent = file.parentFile
-            if (parent != null && !parent.isDirectory && !parent.mkdirs()) {
+            if (parent != null && !parent.isDirectory && !parent.mkdirs() && !parent.isDirectory) {
                 throw IOException("SYNC_DIRECTORY_UNAVAILABLE")
             }
             val payload = try {

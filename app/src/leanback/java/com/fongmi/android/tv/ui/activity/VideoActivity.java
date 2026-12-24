@@ -987,7 +987,8 @@ public class VideoActivity extends TvPlaybackActivity implements VodPlaybackHost
         mBinding.episode.setSelectedPosition(pos);
         if (isLibraryPlayback() && mHistory != null && getIntent().hasExtra("mediaEpisode") && !item.isGeneratedLabel() && item.getNumber() > 0) {
             mHistory.setMediaEpisode(item.getNumber());
-            if (item.getLabel().season() != null) mHistory.setMediaSeason(item.getLabel().season());
+            mHistory.setMediaSeason(item.getLabel().season() != null ? item.getLabel().season()
+                    : (getIntent().hasExtra("mediaSeason") ? getIntent().getIntExtra("mediaSeason", 1) : null));
         }
         syncJetStreamCommands();
     }

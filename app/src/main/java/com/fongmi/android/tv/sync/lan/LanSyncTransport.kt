@@ -32,15 +32,10 @@ class LanSyncTransport @JvmOverloads constructor(
     readTimeoutMs: Long = DEFAULT_READ_TIMEOUT_MS
 ) : LanSyncCoordinator.RemoteClient {
 
-    private val client: OkHttpClient = OkHttpClient.Builder()
-        .proxy(Proxy.NO_PROXY)
-        .socketFactory(DirectSocketFactory)
+    private val client: OkHttpClient = BASE_CLIENT.newBuilder()
         .connectTimeout(connectTimeoutMs.coerceAtLeast(1L), TimeUnit.MILLISECONDS)
         .readTimeout(readTimeoutMs.coerceAtLeast(1L), TimeUnit.MILLISECONDS)
         .writeTimeout(readTimeoutMs.coerceAtLeast(1L), TimeUnit.MILLISECONDS)
-        .followRedirects(false)
-        .followSslRedirects(false)
-        .retryOnConnectionFailure(false)
         .build()
 
     @Volatile
@@ -288,5 +283,12 @@ class LanSyncTransport @JvmOverloads constructor(
         private const val MAX_METADATA_RESPONSE_BYTES = 16 * 1024
         private const val READ_BUFFER_SIZE = 8192
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
+        private val BASE_CLIENT: OkHttpClient = OkHttpClient.Builder()
+            .proxy(Proxy.NO_PROXY)
+            .socketFactory(DirectSocketFactory)
+            .followRedirects(false)
+            .followSslRedirects(false)
+            .retryOnConnectionFailure(false)
+            .build()
     }
 }

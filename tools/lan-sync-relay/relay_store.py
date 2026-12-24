@@ -305,15 +305,23 @@ class RelayStore:
         with self._lock:
             return self._latest_seq
 
+    @staticmethod
+    def _is_valid_token(token: str) -> bool:
+        return bool(token) and all(0x20 <= ord(ch) <= 0x7E for ch in token)
+
     def _load_or_init_token(self, token_override: str | None) -> str:
         if token_override is not None:
             token = token_override.strip()
             if not token:
                 raise ValueError("TOKEN_REQUIRED")
+            if not self._is_valid_token(token):
+                raise ValueError("INVALID_TOKEN")
             return token
         if self.token_path.is_file():
             existing = self.token_path.read_text(encoding="utf-8-sig").strip()
             if existing:
+                if not self._is_valid_token(existing):
+                    raise ValueError("INVALID_TOKEN")
                 return existing
         generated = "".join(secrets.choice(TOKEN_ALPHABET) for _ in range(TOKEN_LENGTH))
         _atomic_write_text(self.token_path, generated + "\n", mode=0o600)

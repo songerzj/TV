@@ -1293,4 +1293,46 @@ class LanSyncCoordinatorTest {
             Thread.interrupted()
         }
     }
+
+    @Test
+    fun rejectsPushResponseWhenAcceptedOrTotalExceedsBatchSize() {
+        val cases = listOf(
+            Pair(2, 0), // accepted > batch.size (1)
+            Pair(1, 1)  // accepted + ignored > batch.size (1)
+        )
+        for ((reportedAccepted, reportedIgnored) in cases) {
+            val store = FakeLocalStore().apply {
+                put(entry("s@@@push-bounds", position = 100L, revision = 1000L))
+            }
+            val journal = MemoryJournal()
+            val remote = FakeRemoteNode(nodeId = "relay-bad", role = "relay").apply {
+                onPush = {
+                    LanSyncProtocol.PushResponse(
+                        protocol = LanSyncProtocol.PROTOCOL,
+                        nodeId = "relay-bad",
+                        epoch = this.journal.read().epoch,
+                        accepted = reportedAccepted,
+                        ignored = reportedIgnored,
+                        latestSeq = reportedAccepted.toLong()
+                    )
+                }
+            }
+
+            val err = assertThrows(LanSyncCoordinator.Failure::class.java) {
+                LanSyncCoordinator.syncTarget(
+                    store = store,
+                    journal = journal,
+                    client = remote,
+                    target = LanSyncCoordinator.Target("http://192.168.1.10:9979", "relay"),
+                    selfNodeId = "self",
+                    token = "secret123456",
+                    now = 2000L
+                )
+            }
+            assertEquals(LanSyncCoordinator.CODE_PROTOCOL_MISMATCH, err.code)
+            assertEquals("INVALID_PUSH_RESPONSE", err.message)
+            val savedCursor = journal.read().peers["relay-bad"]
+            assertTrue(savedCursor == null || savedCursor.lastPushedLocalSeq == 0L)
+        }
+    }
 }

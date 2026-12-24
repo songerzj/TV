@@ -841,6 +841,131 @@ class RelayTests(unittest.TestCase):
             finally:
                 udp.stop()
 
+    def test_ascii_only_tokens_startup_lines_strict_int_and_431_close(self):
+        import lan_sync_relay
+        import relay_server
+
+        # Finding 8: non-printable-ASCII tokens rejected from override and token.txt.
+        for bad_token in ("密码123", "abc\x07def", "line1\nline2", "tab\there"):
+            with tempfile.TemporaryDirectory() as tmp:
+                with self.assertRaisesRegex(ValueError, "INVALID_TOKEN"):
+                    RelayStore(Path(tmp), token_override=bad_token)
+            with tempfile.TemporaryDirectory() as tmp:
+                (Path(tmp) / "token.txt").write_text(bad_token + "\n", encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "INVALID_TOKEN"):
+                    RelayStore(Path(tmp))
+
+        # Finding 13: startup lines distinguish --discover-port 0 vs UDP bind failure, and use effective relay name.
+        with tempfile.TemporaryDirectory() as tmp:
+            store = RelayStore(Path(tmp), token_override="secret123456")
+            disabled_lines = lan_sync_relay.format_startup_lines(
+                store=store,
+                name="Relay-A",
+                host="0.0.0.0",
+                port=9979,
+                discover_port=0,
+                token_from_override=True,
+                requested_discover_port=0,
+            )
+            self.assertTrue(any("disabled (--discover-port 0)" in line for line in disabled_lines))
+            failed_lines = lan_sync_relay.format_startup_lines(
+                store=store,
+                name="Relay-A",
+                host="0.0.0.0",
+                port=9979,
+                discover_port=0,
+                token_from_override=True,
+                requested_discover_port=9980,
+            )
+            self.assertTrue(any("failed to bind :9980" in line for line in failed_lines))
+            self.assertFalse(any("--discover-port 0" in line for line in failed_lines))
+
+            srv_empty_name = RelayHttpServer(("127.0.0.1", 0), store, name="")
+            try:
+                self.assertTrue(bool(srv_empty_name.relay_name))
+            finally:
+                srv_empty_name.server_close()
+
+        # Finding 14: _parse_strict_int rejects non-ASCII digits and signed Content-Length, and 431 sends Connection: close.
+        for bad_int in ("١٢٣", "²", "1_0", ""):
+            with self.assertRaises(ValueError):
+                relay_server._parse_strict_int(bad_int)
+        with self.assertRaises(ValueError):
+            relay_server._parse_strict_int("+10", allow_sign=False)
+        with self.assertRaises(ValueError):
+            relay_server._parse_strict_int("-1", allow_sign=False)
+        self.assertEqual(relay_server._parse_strict_int("42", allow_sign=False), 42)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = RelayStore(Path(tmp), token_override="secret123456")
+            srv = RelayHttpServer(("127.0.0.1", 0), store, name="Strict-Relay")
+            port = srv.server_address[1]
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            try:
+                # Non-ASCII digits in query parameter rejected with 400.
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=2.0)
+                try:
+                    conn.request(
+                        "GET",
+                        "/lan-sync/v1/history/changes?since=%D9%A1",
+                        headers={"X-Lan-Sync-Token": "secret123456"},
+                    )
+                    resp = conn.getresponse()
+                    resp.read()
+                    self.assertEqual(resp.status, 400)
+                finally:
+                    conn.close()
+
+                # Signed or non-ASCII Content-Length rejected with 400 INVALID_CONTENT_LENGTH.
+                for bad_cl in (b"+2", b"-1", b"\xb2"):
+                    raw_sock = socket.create_connection(("127.0.0.1", port), timeout=2.0)
+                    try:
+                        raw_sock.sendall(
+                            b"POST /lan-sync/v1/history/changes HTTP/1.1\r\n"
+                            b"Host: 127.0.0.1\r\n"
+                            b"Content-Type: application/json\r\n"
+                            b"X-Lan-Sync-Token: secret123456\r\n"
+                            b"Content-Length: " + bad_cl + b"\r\n"
+                            b"\r\n"
+                            b"{}"
+                        )
+                        raw_sock.settimeout(2.0)
+                        chunks = []
+                        while True:
+                            chunk = raw_sock.recv(4096)
+                            if not chunk:
+                                break
+                            chunks.append(chunk)
+                        raw_resp = b"".join(chunks)
+                        self.assertIn(b"400", raw_resp)
+                        self.assertIn(b"INVALID_CONTENT_LENGTH", raw_resp)
+                    finally:
+                        raw_sock.close()
+
+                # HTTP 431 (exceeding >100 headers) returns JSON 431 with Connection: close.
+                hdrs = "".join(f"X-Pad-{i}: v\r\n" for i in range(120)).encode("ascii")
+                raw_sock = socket.create_connection(("127.0.0.1", port), timeout=2.0)
+                try:
+                    raw_sock.sendall(b"GET /lan-sync/v1/info HTTP/1.1\r\nHost: 127.0.0.1\r\n" + hdrs + b"\r\n")
+                    raw_sock.settimeout(2.0)
+                    chunks = []
+                    while True:
+                        chunk = raw_sock.recv(4096)
+                        if not chunk:
+                            break
+                        chunks.append(chunk)
+                    raw_resp = b"".join(chunks)
+                    self.assertIn(b"431", raw_resp)
+                    self.assertIn(b"Connection: close", raw_resp)
+                    self.assertIn(b"REQUEST_HEADER_FIELDS_TOO_LARGE", raw_resp)
+                finally:
+                    raw_sock.close()
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                t.join(timeout=2.0)
+
 
 if __name__ == "__main__":
     unittest.main()
