@@ -1,0 +1,277 @@
+#Requires -Version 5.1
+<#
+.SYNOPSIS
+    Installs the TV LAN History Sync Relay as a 24/7 Windows service via NSSM.
+.DESCRIPTION
+    Registers the pure-Python relay service (TVLanSyncRelay) with NSSM, enables
+    stdout/stderr log rotation, automatic startup, restart on failure, and adds
+    Windows Firewall inbound rules on the Private network profile for HTTP TCP
+    (default 9979) and UDP discovery (default 9980).
+#>
+[CmdletBinding()]
+param(
+    [string]$ServiceName = "TVLanSyncRelay",
+    [string]$PythonPath = "",
+    [string]$NssmPath = "",
+    [string]$DataDir = "",
+    [string]$LogDir = "",
+    [string]$HostAddress = "0.0.0.0",
+    [int]$Port = 9979,
+    [int]$DiscoverPort = 9980,
+    [string]$RelayName = $env:COMPUTERNAME,
+    [string]$Token = "",
+    [switch]$SkipFirewall
+)
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = "Stop"
+
+function Test-IsAdministrator {
+    $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+    $principal = New-Object Security.Principal.WindowsPrincipal($identity)
+    return $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+}
+
+function Resolve-PythonExecutable {
+    param([string]$Requested)
+
+    $candidates = New-Object System.Collections.Generic.List[string]
+    if (-not [string]::IsNullOrWhiteSpace($Requested)) {
+        $candidates.Add($Requested)
+    } else {
+        $pyLauncher = Get-Command py -ErrorAction SilentlyContinue
+        if ($pyLauncher) {
+            try {
+                $detected = & $pyLauncher.Source -3 -c "import sys; print(sys.executable)" 2>$null
+                if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace($detected)) {
+                    $candidates.Add($detected.Trim())
+                }
+            } catch {
+            }
+        }
+        $pyCmd = Get-Command python -ErrorAction SilentlyContinue
+        if ($pyCmd -and $pyCmd.Source -notlike "*\WindowsApps\python.exe") {
+            $candidates.Add($pyCmd.Source)
+        }
+        $py3Cmd = Get-Command python3 -ErrorAction SilentlyContinue
+        if ($py3Cmd -and $py3Cmd.Source -notlike "*\WindowsApps\python3.exe") {
+            $candidates.Add($py3Cmd.Source)
+        }
+    }
+
+    foreach ($candidate in $candidates) {
+        if (-not (Test-Path -LiteralPath $candidate -PathType Leaf)) {
+            continue
+        }
+        & $candidate -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)" 2>$null
+        if ($LASTEXITCODE -eq 0) {
+            return (Resolve-Path -LiteralPath $candidate).Path
+        }
+    }
+
+    throw "Python 3.10+ was not found. Install Python 3.10+ from https://www.python.org/ or pass -PythonPath <path\to\python.exe>."
+}
+
+function Resolve-NssmExecutable {
+    param([string]$Requested)
+
+    $candidates = New-Object System.Collections.Generic.List[string]
+    if (-not [string]::IsNullOrWhiteSpace($Requested)) {
+        $candidates.Add($Requested)
+    } else {
+        $cmd = Get-Command nssm -ErrorAction SilentlyContinue
+        if ($cmd) {
+            $candidates.Add($cmd.Source)
+        }
+        $candidates.Add((Join-Path $PSScriptRoot "nssm.exe"))
+        $candidates.Add("C:\nssm\win64\nssm.exe")
+        $candidates.Add("C:\Program Files\nssm\win64\nssm.exe")
+        if ($env:ChocolateyInstall) {
+            $candidates.Add((Join-Path $env:ChocolateyInstall "bin\nssm.exe"))
+        }
+    }
+
+    foreach ($candidate in $candidates) {
+        if (-not [string]::IsNullOrWhiteSpace($candidate) -and (Test-Path -LiteralPath $candidate -PathType Leaf)) {
+            return (Resolve-Path -LiteralPath $candidate).Path
+        }
+    }
+
+    throw "nssm.exe was not found. Install NSSM (e.g. 'winget install NSSM.NSSM' or from https://nssm.cc/) or pass -NssmPath <path\to\nssm.exe>."
+}
+
+function Invoke-Nssm {
+    param(
+        [string]$Executable,
+        [string[]]$Arguments
+    )
+    & $Executable @Arguments
+    if ($LASTEXITCODE -ne 0) {
+        throw "NSSM command failed (exit $LASTEXITCODE): nssm $($Arguments -join ' ')"
+    }
+}
+
+function Write-Utf8NoBomAtomic {
+    param(
+        [string]$Path,
+        [string]$Content
+    )
+    $parent = Split-Path -Parent $Path
+    if (-not (Test-Path -LiteralPath $parent)) {
+        New-Item -ItemType Directory -Path $parent -Force | Out-Null
+    }
+    $tmp = Join-Path $parent (".token." + [Guid]::NewGuid().ToString("N") + ".tmp")
+    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+    try {
+        [System.IO.File]::WriteAllText($tmp, $Content, $utf8NoBom)
+        Move-Item -LiteralPath $tmp -Destination $Path -Force
+    } finally {
+        if (Test-Path -LiteralPath $tmp) {
+            Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+
+if (-not (Test-IsAdministrator)) {
+    throw "Please run this script from an elevated Administrator PowerShell prompt."
+}
+
+if ($Port -lt 1 -or $Port -gt 65535) {
+    throw "Port must be between 1 and 65535."
+}
+if ($DiscoverPort -lt 0 -or $DiscoverPort -gt 65535) {
+    throw "DiscoverPort must be between 0 and 65535."
+}
+
+if ([string]::IsNullOrWhiteSpace($DataDir)) {
+    $baseData = if ($env:ProgramData) { $env:ProgramData } else { $PSScriptRoot }
+    $DataDir = Join-Path $baseData "TVLanSync"
+}
+if ([string]::IsNullOrWhiteSpace($LogDir)) {
+    $LogDir = Join-Path $DataDir "logs"
+}
+if ([string]::IsNullOrWhiteSpace($RelayName)) {
+    $RelayName = "TV-Relay"
+}
+
+$relayScript = Join-Path $PSScriptRoot "lan_sync_relay.py"
+if (-not (Test-Path -LiteralPath $relayScript -PathType Leaf)) {
+    throw "Cannot find lan_sync_relay.py at $relayScript"
+}
+
+$resolvedPython = Resolve-PythonExecutable -Requested $PythonPath
+$resolvedNssm = Resolve-NssmExecutable -Requested $NssmPath
+
+New-Item -ItemType Directory -Path $DataDir -Force | Out-Null
+New-Item -ItemType Directory -Path $LogDir -Force | Out-Null
+
+$tokenFile = Join-Path $DataDir "token.txt"
+if (-not [string]::IsNullOrWhiteSpace($Token)) {
+    # Persist explicit token to token.txt rather than putting secrets in process command-line args.
+    Write-Utf8NoBomAtomic -Path $tokenFile -Content ($Token.Trim() + "`n")
+}
+
+$existing = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
+if ($existing) {
+    Write-Host "Reinstalling existing service '$ServiceName'..."
+    if ($existing.Status -ne "Stopped") {
+        & $resolvedNssm stop $ServiceName | Out-Null
+        Start-Sleep -Seconds 2
+    }
+    Invoke-Nssm -Executable $resolvedNssm -Arguments @("remove", $ServiceName, "confirm")
+}
+
+$stdoutLog = Join-Path $LogDir "relay-stdout.log"
+$stderrLog = Join-Path $LogDir "relay-stderr.log"
+
+$installArgs = @(
+    "install", $ServiceName, $resolvedPython,
+    "-u", "lan_sync_relay.py",
+    "--host", $HostAddress,
+    "--port", "$Port",
+    "--discover-port", "$DiscoverPort",
+    "--data-dir", $DataDir,
+    "--name", $RelayName
+)
+Invoke-Nssm -Executable $resolvedNssm -Arguments $installArgs
+Invoke-Nssm -Executable $resolvedNssm -Arguments @("set", $ServiceName, "AppDirectory", $PSScriptRoot)
+Invoke-Nssm -Executable $resolvedNssm -Arguments @("set", $ServiceName, "DisplayName", "TV LAN History Sync Relay")
+Invoke-Nssm -Executable $resolvedNssm -Arguments @("set", $ServiceName, "Description", "24/7 LAN incremental playback history sync relay for TV")
+Invoke-Nssm -Executable $resolvedNssm -Arguments @("set", $ServiceName, "Start", "SERVICE_AUTO_START")
+Invoke-Nssm -Executable $resolvedNssm -Arguments @("set", $ServiceName, "AppStdout", $stdoutLog)
+Invoke-Nssm -Executable $resolvedNssm -Arguments @("set", $ServiceName, "AppStderr", $stderrLog)
+Invoke-Nssm -Executable $resolvedNssm -Arguments @("set", $ServiceName, "AppStdoutCreationDisposition", "4")
+Invoke-Nssm -Executable $resolvedNssm -Arguments @("set", $ServiceName, "AppStderrCreationDisposition", "4")
+Invoke-Nssm -Executable $resolvedNssm -Arguments @("set", $ServiceName, "AppRotateFiles", "1")
+Invoke-Nssm -Executable $resolvedNssm -Arguments @("set", $ServiceName, "AppRotateOnline", "1")
+Invoke-Nssm -Executable $resolvedNssm -Arguments @("set", $ServiceName, "AppRotateSeconds", "86400")
+Invoke-Nssm -Executable $resolvedNssm -Arguments @("set", $ServiceName, "AppRotateBytes", "5242880")
+Invoke-Nssm -Executable $resolvedNssm -Arguments @("set", $ServiceName, "AppExit", "Default", "Restart")
+Invoke-Nssm -Executable $resolvedNssm -Arguments @("set", $ServiceName, "AppRestartDelay", "5000")
+Invoke-Nssm -Executable $resolvedNssm -Arguments @("set", $ServiceName, "AppThrottle", "1500")
+Invoke-Nssm -Executable $resolvedNssm -Arguments @("set", $ServiceName, "AppStopMethodSkip", "0")
+Invoke-Nssm -Executable $resolvedNssm -Arguments @("set", $ServiceName, "AppStopMethodConsole", "5000")
+
+if (-not $SkipFirewall) {
+    $tcpRuleName = "$ServiceName-HTTP-TCP"
+    $udpRuleName = "$ServiceName-Discovery-UDP"
+    Get-NetFirewallRule -DisplayName $tcpRuleName -ErrorAction SilentlyContinue | Remove-NetFirewallRule
+    Get-NetFirewallRule -DisplayName $udpRuleName -ErrorAction SilentlyContinue | Remove-NetFirewallRule
+
+    New-NetFirewallRule `
+        -DisplayName $tcpRuleName `
+        -Direction Inbound `
+        -Protocol TCP `
+        -LocalPort $Port `
+        -Profile Private `
+        -Action Allow | Out-Null
+
+    if ($DiscoverPort -gt 0) {
+        New-NetFirewallRule `
+            -DisplayName $udpRuleName `
+            -Direction Inbound `
+            -Protocol UDP `
+            -LocalPort $DiscoverPort `
+            -Profile Private `
+            -Action Allow | Out-Null
+    }
+}
+
+Invoke-Nssm -Executable $resolvedNssm -Arguments @("start", $ServiceName)
+
+for ($i = 0; $i -lt 25; $i++) {
+    if (Test-Path -LiteralPath $tokenFile -PathType Leaf) {
+        break
+    }
+    Start-Sleep -Milliseconds 200
+}
+
+$lanIps = @()
+try {
+    $lanIps = @(
+        Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue |
+            Where-Object {
+                $_.IPAddress -notlike "127.*" -and
+                $_.IPAddress -notlike "169.254.*" -and
+                $_.PrefixOrigin -ne "WellKnown"
+            } |
+            Select-Object -ExpandProperty IPAddress -Unique
+    )
+} catch {
+}
+
+Write-Host ""
+Write-Host "Service '$ServiceName' installed and started."
+Write-Host "Python       : $resolvedPython"
+Write-Host "Data dir     : $DataDir"
+Write-Host "Token file   : $tokenFile"
+Write-Host "Logs         : $LogDir"
+if ($lanIps.Count -gt 0) {
+    Write-Host "LAN Relay URLs:"
+    foreach ($ip in $lanIps) {
+        Write-Host "  http://${ip}:$Port"
+    }
+}
+Write-Host ""
+Write-Host "Open the token file above (or run the command below) to read the sync password for your TV/phone:"
+Write-Host "  `"$resolvedPython`" `"$relayScript`" --data-dir `"$DataDir`" --show-token"
