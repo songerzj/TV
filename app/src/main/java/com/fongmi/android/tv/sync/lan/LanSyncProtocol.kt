@@ -5,7 +5,6 @@ import com.github.catvod.utils.Json
 import com.google.gson.JsonArray
 import com.google.gson.JsonElement
 import com.google.gson.JsonObject
-import java.math.BigInteger
 import java.security.MessageDigest
 
 internal object LanSyncJson {
@@ -50,11 +49,6 @@ internal object LanSyncJson {
         return when (number) {
             is Byte, is Short, is Int, is Long -> number.toLong()
             is Double, is Float -> throw IllegalArgumentException(errorCode)
-            is BigInteger -> try {
-                number.longValueExact()
-            } catch (_: ArithmeticException) {
-                throw IllegalArgumentException(errorCode)
-            }
             else -> {
                 val raw = number.toString()
                 if (!EXACT_INT_REGEX.matches(raw)) throw IllegalArgumentException(errorCode)

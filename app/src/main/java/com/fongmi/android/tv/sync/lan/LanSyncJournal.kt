@@ -180,10 +180,20 @@ object LanSyncJournal {
 
             if (winnersById.isEmpty()) return emptyList()
 
+            val sizingObserved = LinkedHashMap(stagedObserved)
+            for ((id, winner) in winnersById) {
+                if (!winner.deleted && !sizingObserved.containsKey(id)) {
+                    sizingObserved[id] = winner.fingerprint()
+                }
+            }
+            val sizingPeers = LinkedHashMap(peers)
+            sizingPeers[fromNodeId] = PeerCursor("0".repeat(MAX_ID_LENGTH), Long.MAX_VALUE, Long.MAX_VALUE)
+
             val finalEpoch = enforceLimitsAndPrune(
                 stagedChanges = stagedChanges,
                 stagedObserved = stagedObserved,
-                peers = peers,
+                sizingObserved = sizingObserved,
+                peers = sizingPeers,
                 currentEpoch = epoch,
                 latestSeq = stagedSeq,
                 clock = stagedClock,
@@ -394,6 +404,7 @@ object LanSyncJournal {
     private fun enforceLimitsAndPrune(
         stagedChanges: MutableMap<String, StoredChange>,
         stagedObserved: MutableMap<String, String>,
+        sizingObserved: MutableMap<String, String> = stagedObserved,
         peers: Map<String, PeerCursor>,
         currentEpoch: String,
         latestSeq: Long,
@@ -401,13 +412,13 @@ object LanSyncJournal {
         now: Long
     ): String {
         val countExceeded = stagedChanges.size > LanSyncProtocol.MAX_RECORDS
-        val upperBytes = quickUpperBoundBytes(currentEpoch, stagedChanges, stagedObserved, peers)
+        val upperBytes = quickUpperBoundBytes(currentEpoch, stagedChanges, sizingObserved, peers)
         if (!countExceeded && upperBytes <= LanSyncProtocol.MAX_DOCUMENT_BYTES) {
             return currentEpoch
         }
 
         var workingEpoch = currentEpoch
-        var serializedBytes = serializeState(workingEpoch, latestSeq, clock, stagedChanges, stagedObserved, peers)
+        var serializedBytes = serializeState(workingEpoch, latestSeq, clock, stagedChanges, sizingObserved, peers)
             .toByteArray(Charsets.UTF_8).size
         val needsPrune = stagedChanges.size > LanSyncProtocol.MAX_RECORDS ||
             serializedBytes > LanSyncProtocol.MAX_DOCUMENT_BYTES
@@ -421,9 +432,12 @@ object LanSyncJournal {
                 for (id in prunable) {
                     stagedChanges.remove(id)
                     stagedObserved.remove(id)
+                    if (sizingObserved !== stagedObserved) {
+                        sizingObserved.remove(id)
+                    }
                 }
                 workingEpoch = nextEpoch(currentEpoch)
-                serializedBytes = serializeState(workingEpoch, latestSeq, clock, stagedChanges, stagedObserved, peers)
+                serializedBytes = serializeState(workingEpoch, latestSeq, clock, stagedChanges, sizingObserved, peers)
                     .toByteArray(Charsets.UTF_8).size
             }
         }

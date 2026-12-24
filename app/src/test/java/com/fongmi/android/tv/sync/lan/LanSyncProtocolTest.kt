@@ -4,12 +4,14 @@ import com.fongmi.android.tv.sync.SyncDocument
 import com.github.catvod.utils.Json
 import com.google.gson.JsonNull
 import com.google.gson.JsonObject
+import com.google.gson.JsonPrimitive
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.math.BigInteger
 
 class LanSyncProtocolTest {
 
@@ -453,5 +455,120 @@ class LanSyncProtocolTest {
         assertEquals(133, state.changes.size)
         assertNotEquals(initialEpoch, state.epoch)
         assertTrue(state.encode().toByteArray(Charsets.UTF_8).size <= LanSyncProtocol.MAX_DOCUMENT_BYTES)
+    }
+
+    @Test
+    fun handlesBigIntegerNumbersWithinAndOutsideLongRangeWithoutApi31Methods() {
+        val scope = SyncDocument.scope(0, "https://example.com/sub.json")
+        val value = JsonObject().apply {
+            add("createTime", JsonPrimitive(BigInteger.valueOf(123456789L)))
+            add("position", JsonPrimitive(BigInteger.valueOf(Long.MAX_VALUE)))
+            add("duration", JsonPrimitive(BigInteger.valueOf(Long.MIN_VALUE)))
+            add("mediaSeason", JsonPrimitive(BigInteger.valueOf(2L)))
+        }
+        val entry = LanHistoryEntry(scope, "s@@@big", Long.MAX_VALUE - 1L, "d1", false, value)
+        assertEquals(123456789L, entry.value.get("createTime").asLong)
+        assertEquals(Long.MAX_VALUE, entry.value.get("position").asLong)
+        assertEquals(Long.MIN_VALUE, entry.value.get("duration").asLong)
+        assertEquals(2, entry.value.get("mediaSeason").asInt)
+
+        val jsonObj = entry.toJson().apply {
+            add("revision", JsonPrimitive(BigInteger.valueOf(Long.MAX_VALUE - 1L)))
+        }
+        assertEquals(Long.MAX_VALUE - 1L, LanHistoryEntry.fromJson(jsonObj).revision)
+
+        val overflowPos = JsonObject().apply {
+            addProperty("createTime", 100L)
+            add("position", JsonPrimitive(BigInteger.valueOf(Long.MAX_VALUE).add(BigInteger.ONE)))
+            addProperty("duration", 1000L)
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            LanHistoryEntry(scope, "s@@@big", 1L, "d1", false, overflowPos)
+        }
+
+        val underflowPos = JsonObject().apply {
+            addProperty("createTime", 100L)
+            add("position", JsonPrimitive(BigInteger.valueOf(Long.MIN_VALUE).subtract(BigInteger.ONE)))
+            addProperty("duration", 1000L)
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            LanHistoryEntry(scope, "s@@@big", 1L, "d1", false, underflowPos)
+        }
+
+        val overflowRev = entry.toJson().apply {
+            add("revision", JsonPrimitive(BigInteger.valueOf(Long.MAX_VALUE).add(BigInteger.ONE)))
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            LanHistoryEntry.fromJson(overflowRev)
+        }
+    }
+
+    @Test
+    fun applyRemoteWinningAccountsForPostAcknowledgeObservedAndPeerCursorHeadroom() {
+        val scope = SyncDocument.scope(0, "https://example.com/sub.json")
+        val now = 200L * 24L * 3600L * 1000L
+        val cutoff = now - LanSyncJournal.TOMBSTONE_PRUNE_AGE_MS
+        val incoming = (0 until 200).map { idx ->
+            LanHistoryEntry(scope, "inc@@@$idx", now + idx, "peer-new", false, historyJson("Inc", now + idx, 5L, 100L))
+        }
+
+        fun buildNearCapState(expiredTombstoneCount: Int): LanSyncJournal.State {
+            val state = LanSyncJournal.State.empty()
+            val chunk = "A".repeat(60 * 1024)
+            var seq = 0L
+            for (i in 0 until 130) {
+                val live = LanHistoryEntry(scope, "live@@@$i", now - 1000L, "a", false, historyJson(chunk, now - 1000L, 1L, 10L))
+                seq += 1L
+                state.changes[live.id()] = LanSyncJournal.StoredChange(seq, live, "a")
+            }
+            for (i in 0 until expiredTombstoneCount) {
+                val tomb = LanHistoryEntry(scope, "old@@@$i", cutoff - 10L, "a", true, JsonObject())
+                seq += 1L
+                state.changes[tomb.id()] = LanSyncJournal.StoredChange(seq, tomb, "a")
+            }
+            // Pad remaining room so (base + 200 incoming changes) <= 8 MiB, while adding 200 observed entries exceeds 8 MiB.
+            state.latestSeq = seq
+            state.clock = now - 1000L
+            val targetBaseBytes = LanSyncProtocol.MAX_DOCUMENT_BYTES - 70_000
+            var remaining = targetBaseBytes - state.encode().toByteArray(Charsets.UTF_8).size
+            var padIdx = 0
+            while (remaining > 1000) {
+                val len = minOf(60 * 1024, remaining - 300)
+                val pad = LanHistoryEntry(scope, "pad@@@$padIdx", now - 1000L, "a", false, historyJson("P".repeat(len), now - 1000L, 1L, 10L))
+                seq += 1L
+                padIdx += 1
+                state.changes[pad.id()] = LanSyncJournal.StoredChange(seq, pad, "a")
+                state.latestSeq = seq
+                remaining = targetBaseBytes - state.encode().toByteArray(Charsets.UTF_8).size
+            }
+            return state
+        }
+
+        // Case A: Expired tombstones present -> applyRemoteWinning prunes them proactively so acknowledge + peer cursor + encode succeeds.
+        val withTombstones = buildNearCapState(expiredTombstoneCount = 300)
+        val initialEpoch = withTombstones.epoch
+        val winners = withTombstones.applyRemoteWinning(incoming, "peer-new", now = now)
+        assertEquals(200, winners.size)
+        assertNotEquals(initialEpoch, withTombstones.epoch)
+        // Committed observed map must NOT be mutated before acknowledge().
+        assertTrue(withTombstones.observed.isEmpty())
+
+        withTombstones.acknowledge(winners.associateBy { it.id() }, winners.map { it.id() }.toSet())
+        withTombstones.peers["peer-new"] = LanSyncJournal.PeerCursor("ep-remote-1", 200L, withTombstones.latestSeq)
+        assertEquals(200, withTombstones.observed.size)
+        assertTrue(withTombstones.encode().toByteArray(Charsets.UTF_8).size <= LanSyncProtocol.MAX_DOCUMENT_BYTES)
+
+        // Case B: No expired tombstones -> applyRemoteWinning rejects atomically UP FRONT before Room apply/acknowledge.
+        val withoutTombstones = buildNearCapState(expiredTombstoneCount = 0)
+        val epochBefore = withoutTombstones.epoch
+        val seqBefore = withoutTombstones.latestSeq
+        val countBefore = withoutTombstones.changes.size
+        assertThrows(IllegalArgumentException::class.java) {
+            withoutTombstones.applyRemoteWinning(incoming, "peer-new", now = now)
+        }
+        assertEquals(epochBefore, withoutTombstones.epoch)
+        assertEquals(seqBefore, withoutTombstones.latestSeq)
+        assertEquals(countBefore, withoutTombstones.changes.size)
+        assertTrue(withoutTombstones.observed.isEmpty())
     }
 }
