@@ -484,23 +484,14 @@ class RelayStore:
                 if needs_prune:
                     current_ms = now_ms if now_ms is not None else int(time.time() * 1000)
                     cutoff_ms = current_ms - TOMBSTONE_PRUNE_AGE_MS
-                    prunable = sorted(
-                        (
-                            (rec.entry["revision"], rec.seq, eid)
-                            for eid, rec in staged.items()
-                            if rec.entry["deleted"] and rec.entry["revision"] < cutoff_ms
-                        ),
-                        key=lambda item: (item[0], item[1]),
-                    )
-                    pruned_any = False
-                    for _, _, eid in prunable:
-                        del staged[eid]
-                        pruned_any = True
-                        if len(staged) <= MAX_RECORDS:
-                            serialized = self._serialize_state(self._node_id, new_epoch, new_seq, staged)
-                            if len(serialized.encode("utf-8")) <= MAX_DOC_BYTES:
-                                break
-                    if pruned_any:
+                    prunable = [
+                        eid
+                        for eid, rec in staged.items()
+                        if rec.entry["deleted"] and rec.entry["revision"] < cutoff_ms
+                    ]
+                    if prunable:
+                        for eid in prunable:
+                            del staged[eid]
                         new_epoch = str(uuid.uuid4())
                         serialized = self._serialize_state(self._node_id, new_epoch, new_seq, staged)
 

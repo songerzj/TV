@@ -1,3 +1,4 @@
+import errno
 import hashlib
 import http.client
 import json
@@ -28,7 +29,7 @@ from relay_store import (
     is_local_peer,
     is_portable_url,
 )
-from relay_server import DiscoveryResponder, RelayHttpServer
+from relay_server import DiscoveryResponder, RelayHttpServer, RelayRequestHandler
 
 
 class RelayTests(unittest.TestCase):
@@ -294,25 +295,34 @@ class RelayTests(unittest.TestCase):
             orig_epoch = store.epoch
             scope = hashlib.sha256(b"0\nhttps://example.com/sub.json").hexdigest()
             now_ms = 2_000_000_000_000
-            old_rev = now_ms - TOMBSTONE_PRUNE_AGE_MS - 10_000
-            with mock.patch.object(relay_store, "MAX_RECORDS", 2):
-                tomb_old = {"kind": "history", "scope": scope, "key": "s@@@old", "revision": old_rev, "device": "a", "deleted": True, "value": {}}
+            old_rev_1 = now_ms - TOMBSTONE_PRUNE_AGE_MS - 20_000
+            old_rev_2 = now_ms - TOMBSTONE_PRUNE_AGE_MS - 10_000
+            with mock.patch.object(relay_store, "MAX_RECORDS", 3):
+                tomb_old_1 = {"kind": "history", "scope": scope, "key": "s@@@old1", "revision": old_rev_1, "device": "a", "deleted": True, "value": {}}
+                tomb_old_2 = {"kind": "history", "scope": scope, "key": "s@@@old2", "revision": old_rev_2, "device": "a", "deleted": True, "value": {}}
                 live_1 = {"kind": "history", "scope": scope, "key": "s@@@1", "revision": now_ms - 1000, "device": "a", "deleted": False, "value": {"vodName": "A", "createTime": 1, "position": 1, "duration": 10}}
                 live_2 = {"kind": "history", "scope": scope, "key": "s@@@2", "revision": now_ms, "device": "a", "deleted": False, "value": {"vodName": "B", "createTime": 2, "position": 2, "duration": 10}}
-                store.merge_entries([tomb_old, live_1], "a", now_ms=now_ms)
+                live_3 = {"kind": "history", "scope": scope, "key": "s@@@3", "revision": now_ms + 1, "device": "a", "deleted": False, "value": {"vodName": "C", "createTime": 3, "position": 3, "duration": 10}}
+                live_4 = {"kind": "history", "scope": scope, "key": "s@@@4", "revision": now_ms + 2, "device": "a", "deleted": False, "value": {"vodName": "D", "createTime": 4, "position": 4, "duration": 10}}
+                store.merge_entries([tomb_old_1, tomb_old_2, live_1], "a", now_ms=now_ms)
                 self.assertEqual(store.epoch, orig_epoch)
-                # Adding live_2 exceeds MAX_RECORDS=2 -> prunes old tombstone and rotates epoch
-                res = store.merge_entries([live_2], "a", now_ms=now_ms)
-                self.assertNotEqual(res["epoch"], orig_epoch)
-                self.assertEqual(store.epoch, res["epoch"])
+                # Adding live_2 exceeds MAX_RECORDS=3 -> prunes ALL expired tombstones in one pass & rotates epoch once
+                with mock.patch.object(store, "_serialize_state", wraps=store._serialize_state) as spy_ser:
+                    res = store.merge_entries([live_2], "a", now_ms=now_ms)
+                    self.assertLessEqual(spy_ser.call_count, 2)
+                rotated_epoch = res["epoch"]
+                self.assertNotEqual(rotated_epoch, orig_epoch)
+                self.assertEqual(store.epoch, rotated_epoch)
                 keys = {c["entry"]["key"] for c in store.changes_since(0, limit=10)["changes"]}
                 self.assertEqual(keys, {"s@@@1", "s@@@2"})
-                # Adding a 3rd live record with no prunable tombstones fails without corrupting state
-                live_3 = {"kind": "history", "scope": scope, "key": "s@@@3", "revision": now_ms + 1, "device": "a", "deleted": False, "value": {"vodName": "C", "createTime": 3, "position": 3, "duration": 10}}
+                # Adding live_3 fits within MAX_RECORDS=3 and does NOT rotate epoch again
+                res3 = store.merge_entries([live_3], "a", now_ms=now_ms)
+                self.assertEqual(res3["epoch"], rotated_epoch)
+                # Adding live_4 with no prunable tombstones fails without corrupting state
                 with self.assertRaises(ValueError):
-                    store.merge_entries([live_3], "a", now_ms=now_ms)
+                    store.merge_entries([live_4], "a", now_ms=now_ms)
                 keys_after = {c["entry"]["key"] for c in store.changes_since(0, limit=10)["changes"]}
-                self.assertEqual(keys_after, {"s@@@1", "s@@@2"})
+                self.assertEqual(keys_after, {"s@@@1", "s@@@2", "s@@@3"})
 
     def test_concurrent_merges_are_thread_safe(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -662,6 +672,135 @@ class RelayTests(unittest.TestCase):
             combined_logs = stdout + "\n" + stderr
             self.assertNotIn(token, combined_logs)
             self.assertIn(str(token_file), combined_logs)
+
+    def test_discovery_responder_recovers_from_transient_udp_errors(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = RelayStore(Path(tmp), token_override="secret123456")
+            responder = DiscoveryResponder(0, store, name="Home-PC", http_port=9979)
+            probe_payload = json.dumps(
+                {
+                    "magic": "tv-lan-sync",
+                    "protocol": 1,
+                    "type": "discover",
+                    "fromNodeId": "peer1",
+                    "groupHash": group_hash("secret123456"),
+                }
+            ).encode("utf-8")
+            sent: list[tuple[bytes, tuple[str, int]]] = []
+            events = iter(
+                [
+                    ConnectionResetError(10054, "An existing connection was forcibly closed by the remote host"),
+                    OSError(errno.EMSGSIZE, "Message too long"),
+                    OSError(10040, "WSAEMSGSIZE"),
+                    (probe_payload, ("192.168.1.50", 54321)),
+                ]
+            )
+
+            class FakeUdpSocket:
+                def recvfrom(self, _bufsize: int):
+                    item = next(events, None)
+                    if item is None:
+                        responder._stop_event.set()
+                        raise socket.timeout()
+                    if isinstance(item, BaseException):
+                        raise item
+                    return item
+
+                def sendto(self, data: bytes, addr: tuple[str, int]) -> int:
+                    sent.append((data, addr))
+                    return len(data)
+
+            responder._sock = FakeUdpSocket()  # type: ignore[assignment]
+            responder._serve_loop()
+
+            self.assertEqual(len(sent), 1)
+            ann = json.loads(sent[0][0].decode("utf-8"))
+            self.assertEqual(sent[0][1], ("192.168.1.50", 54321))
+            self.assertEqual((ann["type"], ann["httpPort"], ann["role"]), ("announce", 9979, "relay"))
+
+    def test_http_unrecognized_verb_malformed_url_and_socket_timeout(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = RelayStore(Path(tmp), token_override="secret123456")
+            logs: list[str] = []
+            srv = RelayHttpServer(("127.0.0.1", 0), store, name="Home-PC", log_fn=logs.append)
+            port = srv.server_address[1]
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            try:
+                # Handler must have a bounded socket timeout
+                self.assertIsNotNone(RelayRequestHandler.timeout)
+                self.assertGreater(RelayRequestHandler.timeout, 0)
+
+                # Unrecognized verb (TRACE / PROPFIND) from LAN peer -> JSON 405/501 with security headers
+                for verb, path in [("TRACE", "/lan-sync/v1/info"), ("PROPFIND", "/lan-sync/v1/history/changes")]:
+                    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=2.0)
+                    try:
+                        conn.request(verb, path)
+                        resp = conn.getresponse()
+                        body = resp.read()
+                        self.assertIn(resp.status, (405, 501), verb)
+                        self.assertEqual(resp.getheader("Cache-Control"), "no-store")
+                        self.assertEqual(resp.getheader("X-Content-Type-Options"), "nosniff")
+                        self.assertIn("application/json", resp.getheader("Content-Type") or "")
+                        parsed = json.loads(body.decode("utf-8"))
+                        self.assertIn("error", parsed)
+                    finally:
+                        conn.close()
+
+                # Unrecognized verb from non-LAN peer MUST return JSON 403 with security headers
+                with mock.patch("relay_server.is_local_peer", return_value=False):
+                    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=2.0)
+                    try:
+                        conn.request("TRACE", "/lan-sync/v1/info")
+                        resp = conn.getresponse()
+                        body = resp.read()
+                        self.assertEqual(resp.status, 403)
+                        self.assertEqual(resp.getheader("Cache-Control"), "no-store")
+                        self.assertEqual(resp.getheader("X-Content-Type-Options"), "nosniff")
+                        self.assertIn("application/json", resp.getheader("Content-Type") or "")
+                        self.assertEqual(json.loads(body.decode("utf-8"))["error"], "FORBIDDEN_NON_LAN")
+                    finally:
+                        conn.close()
+
+                # Malformed URL path must not crash log_request or handler
+                raw_sock = socket.create_connection(("127.0.0.1", port), timeout=2.0)
+                try:
+                    raw_sock.sendall(b"GET http://[bad HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+                    raw_resp = raw_sock.recv(4096)
+                    self.assertIn(b"400", raw_resp)
+                    self.assertIn(b"application/json", raw_resp)
+                    self.assertIn(b"no-store", raw_resp)
+                finally:
+                    raw_sock.close()
+
+                # Mid-body stall must time out cleanly instead of hanging forever
+                with mock.patch.object(RelayRequestHandler, "timeout", 0.2):
+                    stall_sock = socket.create_connection(("127.0.0.1", port), timeout=2.0)
+                    try:
+                        stall_sock.sendall(
+                            b"POST /lan-sync/v1/history/changes HTTP/1.1\r\n"
+                            b"Host: 127.0.0.1\r\n"
+                            b"Content-Type: application/json\r\n"
+                            b"X-Lan-Sync-Token: secret123456\r\n"
+                            b"Content-Length: 100\r\n"
+                            b"\r\n"
+                            b"{\"pro"
+                        )
+                        stall_sock.settimeout(1.5)
+                        start = time.monotonic()
+                        chunk = stall_sock.recv(1024)
+                        elapsed = time.monotonic() - start
+                        self.assertEqual(chunk, b"")
+                        self.assertLess(elapsed, 1.2)
+                    finally:
+                        stall_sock.close()
+
+                # Logs must never leak plaintext token
+                self.assertFalse(any("secret123456" in line for line in logs))
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                t.join(timeout=2.0)
 
 
 if __name__ == "__main__":
