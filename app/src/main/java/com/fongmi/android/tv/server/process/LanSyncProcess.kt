@@ -2,6 +2,7 @@ package com.fongmi.android.tv.server.process
 
 import com.fongmi.android.tv.diagnostics.DiagnosticManager
 import com.fongmi.android.tv.server.impl.Process
+import com.fongmi.android.tv.sync.lan.LanSyncManager
 import com.fongmi.android.tv.sync.lan.LanSyncProtocol
 import com.google.gson.JsonObject
 import fi.iki.elonen.NanoHTTPD
@@ -277,6 +278,6 @@ class LanSyncProcess(
         private val ASCII_DIGITS_REGEX = Regex("^[0-9]+$")
 
         @Volatile
-        var defaultHandlerProvider: () -> Handler = { DisabledHandler }
+        var defaultHandlerProvider: () -> Handler = { LanSyncManager.get().asServerHandler() }
     }
 }

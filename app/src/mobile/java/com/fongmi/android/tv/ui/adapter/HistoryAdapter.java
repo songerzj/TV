@@ -11,6 +11,7 @@ import com.fongmi.android.tv.api.config.VodConfig;
 import com.fongmi.android.tv.R;
 import com.fongmi.android.tv.bean.History;
 import com.fongmi.android.tv.databinding.AdapterVodBinding;
+import com.fongmi.android.tv.sync.lan.LanSyncManager;
 import com.fongmi.android.tv.utils.ImgUtil;
 import com.fongmi.android.tv.utils.HistoryProgressText;
 import com.fongmi.android.tv.utils.ContinueWatchingProgress;
@@ -56,6 +57,7 @@ public class HistoryAdapter extends BaseDiffAdapter<History, HistoryAdapter.View
         super.clear();
         setDelete(false);
         History.delete(VodConfig.getCid());
+        LanSyncManager.get().onHistoryDeleted();
     }
 
     @NonNull

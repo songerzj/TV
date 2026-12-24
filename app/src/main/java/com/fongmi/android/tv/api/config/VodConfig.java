@@ -13,6 +13,7 @@ import com.fongmi.android.tv.bean.Site;
 import com.fongmi.android.tv.event.ConfigEvent;
 import com.fongmi.android.tv.event.RefreshEvent;
 import com.fongmi.android.tv.impl.Callback;
+import com.fongmi.android.tv.sync.lan.LanSyncManager;
 import com.fongmi.android.tv.utils.UrlUtil;
 import com.github.catvod.bean.Doh;
 import com.github.catvod.bean.Header;
@@ -107,6 +108,7 @@ public class VodConfig extends BaseConfig {
     protected void postEvent() {
         super.postEvent();
         ConfigEvent.vod();
+        LanSyncManager.get().onVodConfigLoaded();
     }
 
     @Override
