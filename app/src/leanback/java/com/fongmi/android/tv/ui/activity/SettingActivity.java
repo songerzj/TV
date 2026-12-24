@@ -54,6 +54,7 @@ import com.fongmi.android.tv.ui.dialog.AppLanguageDialog;
 import com.fongmi.android.tv.ai.subtitle.AiSubtitleSettingsActivity;
 import com.fongmi.android.tv.ui.dialog.ConfigDialog;
 import com.fongmi.android.tv.ui.dialog.CloudflarePreferredDialog;
+import com.fongmi.android.tv.ui.dialog.LanSyncDialog;
 import com.fongmi.android.tv.ui.dialog.SyncplayDialog;
 import com.fongmi.android.tv.ui.dialog.WebDavSyncDialog;
 import com.fongmi.android.tv.sync.WebDavSyncManager;
@@ -265,6 +266,7 @@ public class SettingActivity extends BaseActivity implements ConfigListener, Sit
         setRowValue(JetStreamSettingView.KEY_CF_PREFERRED, getCloudflarePreferredStatus());
         refreshSyncplayRows(SyncplaySession.get().status());
         setRowValue(JetStreamSettingView.KEY_WEBDAV, getWebDavStatus());
+        setRowValue(JetStreamSettingView.KEY_LAN_SYNC, LanSyncDialog.statusSummary(this));
         setThemeText();
         mBinding.settingView.refreshThemeSelection();
         setRowValue(JetStreamSettingView.KEY_SIZE, size[PlayerSetting.getSize()]);
@@ -490,6 +492,7 @@ public class SettingActivity extends BaseActivity implements ConfigListener, Sit
                 if (dialog != null) JetStreamDialogDecor.tintButtons(dialog);
             }
             case JetStreamSettingView.KEY_WEBDAV -> JetStreamDialogDecor.tintButtons(WebDavSyncDialog.show(this, this::refreshAppRows));
+            case JetStreamSettingView.KEY_LAN_SYNC -> JetStreamDialogDecor.tintButtons(LanSyncDialog.show(this, this::refreshAppRows));
             case JetStreamSettingView.KEY_CACHE -> onCache();
             case JetStreamSettingView.KEY_MAINTENANCE -> com.fongmi.android.tv.ui.dialog.MaintenanceDialog.show(this);
             case JetStreamSettingView.KEY_MPV_LOG -> setMpvLog();
