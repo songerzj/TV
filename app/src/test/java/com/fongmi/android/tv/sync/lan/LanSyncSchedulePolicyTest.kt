@@ -1500,6 +1500,114 @@ class LanSyncSchedulePolicyTest {
     }
 
     @Test
+    fun losingLocalEditDoesNotClobberObservedWhenConcurrentInboundRestoresBaseFingerprint() {
+        val now = AtomicLong(1500L)
+        val initialFp1 = sampleEntry("site@@@losing-edit", rev = 1000L, position = 100_000L, device = "node-seed")
+        val localFp2 = sampleEntry("site@@@losing-edit", rev = 1500L, position = 200_000L, device = "")
+        val inboundRestoredFp1 = initialFp1.changed(3000L, "node-phone")
+        assertEquals(initialFp1.fingerprint(), inboundRestoredFp1.fingerprint())
+
+        val baseStore = InMemoryLocalStore()
+        val journal = InMemoryJournalStore()
+        val manager = createManager(
+            options = LanSyncSettings.Options(enabled = true, relayUrl = "", token = testToken),
+            nodeId = "node-tv",
+            localStore = baseStore,
+            journal = journal,
+            clock = { now.get() }
+        )
+        val handler = manager.asServerHandler()
+
+        // Seed initial entry so baseObserved[K] = fp1 and baseChanges[K] has rev=1000.
+        assertEquals(
+            1,
+            handler.receivePush(
+                LanSyncProtocol.PushRequest(LanSyncProtocol.PROTOCOL, "node-seed", listOf(initialFp1))
+            ).accepted
+        )
+
+        manager.runWithOutboundSessionForTest(journal, baseStore, "node-tv") { sessionJournal, sessionStore ->
+            val state = sessionJournal.read()
+
+            // Local edit puts fp2 in Room; outbound snapshots & observes outChange(rev=1500, fp2).
+            baseStore.put(localFp2)
+            val before = sessionStore.snapshot()
+            assertEquals(1, state.observeLocal(before.entries, "node-tv", now.get()))
+            assertEquals(localFp2.fingerprint(), state.observed[initialFp1.id()])
+
+            // Before outbound writes, concurrent inbound applies higher-rev (3000) entry with fp1 (== baseFp!).
+            assertEquals(
+                1,
+                handler.receivePush(
+                    LanSyncProtocol.PushRequest(LanSyncProtocol.PROTOCOL, "node-phone", listOf(inboundRestoredFp1))
+                ).accepted
+            )
+
+            // Outbound writes: outChange(1500) loses to diskChange(3000), and mergedObserved[K] MUST stay fp1!
+            sessionJournal.write(state)
+        }
+
+        val after = journal.read()
+        val seqAfterMerge = after.latestSeq
+        assertEquals(inboundRestoredFp1.fingerprint(), after.observed[initialFp1.id()])
+        assertEquals(3000L, after.changes[initialFp1.id()]!!.entry.revision)
+        assertEquals("node-phone", after.changes[initialFp1.id()]!!.originNodeId)
+
+        // Subsequent info() must see Room(fp1) == observed(fp1) and produce 0 fake local edits.
+        assertEquals(seqAfterMerge, handler.info().latestSeq)
+    }
+
+    @Test
+    fun losingFirstTimeLocalRowDoesNotWriteGhostObservedAgainstConcurrentInboundTombstone() {
+        val now = AtomicLong(1500L)
+        val firstTimeLocal = sampleEntry("site@@@losing-first", rev = 1500L, position = 100_000L, device = "")
+        val inboundTombstone = firstTimeLocal.tombstone(3000L, "node-phone")
+        val baseStore = InMemoryLocalStore().apply { put(firstTimeLocal) }
+        val journal = InMemoryJournalStore()
+        val manager = createManager(
+            options = LanSyncSettings.Options(enabled = true, relayUrl = "", token = testToken),
+            nodeId = "node-tv",
+            localStore = baseStore,
+            journal = journal,
+            clock = { now.get() }
+        )
+        val handler = manager.asServerHandler()
+
+        manager.runWithOutboundSessionForTest(journal, baseStore, "node-tv") { sessionJournal, sessionStore ->
+            // baseObserved[K] == null, baseChanges[K] == null.
+            val state = sessionJournal.read()
+            val before = sessionStore.snapshot()
+            // First-time local row gets revision = createTime = 1500 and state.observed[K] = fp1.
+            assertEquals(1, state.observeLocal(before.entries, "node-tv", now.get()))
+            assertEquals(1500L, state.changes[firstTimeLocal.id()]!!.entry.revision)
+            assertEquals(firstTimeLocal.fingerprint(), state.observed[firstTimeLocal.id()])
+
+            // Before outbound writes, concurrent inbound applies tombstone(rev=3000), deleting K from Room
+            // and leaving disk.observed[K] == null (== baseFp!).
+            assertEquals(
+                1,
+                handler.receivePush(
+                    LanSyncProtocol.PushRequest(LanSyncProtocol.PROTOCOL, "node-phone", listOf(inboundTombstone))
+                ).accepted
+            )
+            assertNull(baseStore.snapshot().entries[firstTimeLocal.id()])
+
+            // Outbound writes: outChange(1500) loses to tombstone(3000), and mergedObserved[K] MUST stay null!
+            sessionJournal.write(state)
+        }
+
+        val after = journal.read()
+        val seqAfterMerge = after.latestSeq
+        assertNull(after.observed[firstTimeLocal.id()])
+        assertTrue(after.changes[firstTimeLocal.id()]!!.entry.deleted)
+        assertEquals(3000L, after.changes[firstTimeLocal.id()]!!.entry.revision)
+        assertEquals("node-phone", after.changes[firstTimeLocal.id()]!!.originNodeId)
+
+        // Subsequent info() must see Room(absent) == observed(null) and produce 0 spurious mutations.
+        assertEquals(seqAfterMerge, handler.info().latestSeq)
+    }
+
+    @Test
     fun manualSyncNowBypassesFreshEmptyDiscoveryCacheAndPhase2ScanUsesNewlyFoundRelay() {
         val now = AtomicLong(1_500_000L)
         val relayUrl = "http://192.168.1.40:9979"

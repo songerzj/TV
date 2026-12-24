@@ -1219,7 +1219,9 @@ class LanSyncManager internal constructor(
                 val baseFp = baseObserved[id]
                 val diskFp = disk.observed[id]
                 val outFp = state.observed[id]
-                if ((id in outChangeWonIds && outFp != baseFp) || (diskFp == baseFp && outFp != baseFp)) {
+                val shouldApplyOutFp = (id in outChangeWonIds && outFp != baseFp) ||
+                    (diskFp == baseFp && disk.changes[id] == baseChanges[id] && outFp != baseFp)
+                if (shouldApplyOutFp) {
                     if (outFp == null) mergedObserved.remove(id) else mergedObserved[id] = outFp
                 }
             }
