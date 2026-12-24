@@ -882,7 +882,10 @@ class LanSyncCoordinatorTest {
             epStore, epJournal, epRelay, target, "self", "secret123456", 3000L
         )
         assertEquals(1, epOutcome.pushed)
-        assertEquals("pruned-new-epoch", epJournal.read().peers["relay-ep"]!!.epoch)
+        assertEquals(
+            LanSyncJournal.PeerCursor("pruned-new-epoch", 0L, 0L),
+            epJournal.read().peers["relay-ep"]
+        )
 
         // 4. Remote wipe mid-push between Batch 1 and Batch 2 resets lastPushedLocalSeq to 0 so Batch 1 is recovered next sync.
         val wipeStore = FakeLocalStore((1..250).map { i -> entry("w@@@$i", i.toLong(), i.toLong()) })
@@ -905,6 +908,139 @@ class LanSyncCoordinatorTest {
         assertEquals(200, afterMidWipe.pushed)
         assertNotNull(wipeRelay.entry("w@@@1"))
         assertNotNull(wipeRelay.entry("w@@@250"))
+    }
+
+    @Test
+    fun midPushRemoteWipeWithConcurrentWritesResetsBothCursorsWithoutDataLoss() {
+        val target = LanSyncCoordinator.Target("http://192.168.1.2:9979", "relay")
+
+        // Case A: K == cursor.lastPulledSeq (concurrent writes bring wiped relay to same seq as old cursor).
+        val storeEq = FakeLocalStore(
+            listOf(
+                entry("a@@@1", position = 10L, revision = 10L),
+                entry("a@@@2", position = 20L, revision = 20L)
+            )
+        )
+        val journalEq = MemoryJournal()
+        val relayEq = FakeRemoteNode(nodeId = "relay-wipe-eq")
+        LanSyncCoordinator.syncTarget(storeEq, journalEq, relayEq, target, "self", "secret123456", 1000L)
+        assertEquals(2L, journalEq.read().peers["relay-wipe-eq"]!!.lastPulledSeq)
+
+        // Local adds a@@@3; right before push lands, relay is wiped to E2 and another device writes K=2 records.
+        storeEq.put(entry("a@@@3", position = 30L, revision = 30L))
+        var injectedEq = false
+        relayEq.onPush = { _ ->
+            if (!injectedEq) {
+                injectedEq = true
+                relayEq.wipe("epoch-wipe-eq")
+                relayEq.seed(
+                    entry("c@@@1", position = 101L, revision = 101L, device = "other"),
+                    entry("c@@@2", position = 102L, revision = 102L, device = "other"),
+                    originNodeId = "other"
+                )
+            }
+            null
+        }
+        val midEq = LanSyncCoordinator.syncTarget(storeEq, journalEq, relayEq, target, "self", "secret123456", 2000L)
+        assertEquals(1, midEq.pushed)
+        assertEquals(
+            LanSyncJournal.PeerCursor("epoch-wipe-eq", 0L, 0L),
+            journalEq.read().peers["relay-wipe-eq"]
+        )
+        assertNull(relayEq.entry("a@@@1"))
+        assertNull(storeEq.findByKey("c@@@1"))
+
+        // Next sync pulls both concurrent records c@@@1..2 AND re-pushes lost a@@@1..2.
+        val recoveredEq = LanSyncCoordinator.syncTarget(storeEq, journalEq, relayEq, target, "self", "secret123456", 3000L)
+        assertEquals(2, recoveredEq.updated)
+        assertEquals(2, recoveredEq.pushed)
+        assertNotNull(storeEq.findByKey("c@@@1"))
+        assertNotNull(storeEq.findByKey("c@@@2"))
+        assertNotNull(relayEq.entry("a@@@1"))
+        assertNotNull(relayEq.entry("a@@@2"))
+        assertNotNull(relayEq.entry("a@@@3"))
+
+        // Case B: K > cursor.lastPulledSeq (concurrent writes push wiped relay past old cursor).
+        val storeGt = FakeLocalStore(
+            listOf(
+                entry("b@@@1", position = 10L, revision = 10L),
+                entry("b@@@2", position = 20L, revision = 20L)
+            )
+        )
+        val journalGt = MemoryJournal()
+        val relayGt = FakeRemoteNode(nodeId = "relay-wipe-gt")
+        LanSyncCoordinator.syncTarget(storeGt, journalGt, relayGt, target, "self", "secret123456", 1000L)
+
+        storeGt.put(entry("b@@@3", position = 30L, revision = 30L))
+        var injectedGt = false
+        relayGt.onPush = { _ ->
+            if (!injectedGt) {
+                injectedGt = true
+                relayGt.wipe("epoch-wipe-gt")
+                val concurrent = (1..5).map { i ->
+                    entry("d@@@$i", position = 200L + i, revision = 200L + i, device = "other")
+                }
+                relayGt.seed(*concurrent.toTypedArray(), originNodeId = "other")
+            }
+            null
+        }
+        LanSyncCoordinator.syncTarget(storeGt, journalGt, relayGt, target, "self", "secret123456", 2000L)
+        assertEquals(
+            LanSyncJournal.PeerCursor("epoch-wipe-gt", 0L, 0L),
+            journalGt.read().peers["relay-wipe-gt"]
+        )
+
+        val recoveredGt = LanSyncCoordinator.syncTarget(storeGt, journalGt, relayGt, target, "self", "secret123456", 3000L)
+        assertEquals(5, recoveredGt.updated)
+        assertEquals(2, recoveredGt.pushed)
+        for (i in 1..5) assertNotNull(storeGt.findByKey("d@@@$i"))
+        assertNotNull(relayGt.entry("b@@@1"))
+        assertNotNull(relayGt.entry("b@@@2"))
+        assertNotNull(relayGt.entry("b@@@3"))
+    }
+
+    @Test
+    fun midRecoveryBatchFailurePreservesRemainingSameOriginEntriesOnRetry() {
+        val target = LanSyncCoordinator.Target("http://192.168.1.2:9979", "relay")
+        val relay = FakeRemoteNode(nodeId = "relay-rec")
+        val seeded = (1..250).map { i ->
+            entry("rec@@@$i", position = i.toLong(), revision = i.toLong(), device = "other")
+        }
+        relay.seed(*seeded.toTypedArray(), originNodeId = "other")
+
+        // Device pulls all 250 records from relay-rec -> all 250 have originNodeId == "relay-rec" in local journal.
+        val store = FakeLocalStore()
+        val journal = MemoryJournal()
+        val pulled = LanSyncCoordinator.syncTarget(store, journal, relay, target, "self", "secret123456", 1000L)
+        assertEquals(250, pulled.updated)
+        assertEquals("relay-rec", journal.read().changes[idForKey("rec@@@250")]!!.originNodeId)
+
+        // Wipe relay -> recovery must re-push all 250 entries across 2 batches (200 + 50).
+        relay.wipe("epoch-after-wipe")
+        var failBatchTwo = true
+        relay.onPush = { _ ->
+            if (failBatchTwo && relay.pushCalls == 2) {
+                failBatchTwo = false
+                throw IOException("RECOVERY_BATCH_2_DROP")
+            }
+            null
+        }
+        assertThrows(IOException::class.java) {
+            LanSyncCoordinator.syncTarget(store, journal, relay, target, "self", "secret123456", 2000L)
+        }
+        // Batch 1 succeeded, but because Batch 2 still holds originNodeId == "relay-rec" entries, lastPushedLocalSeq MUST stay 0.
+        assertEquals(0L, journal.read().peers["relay-rec"]!!.lastPushedLocalSeq)
+        assertEquals(200L, journal.read().peers["relay-rec"]!!.lastPulledSeq)
+        assertNull(relay.entry("rec@@@250"))
+
+        // Retry restores the remaining 50 same-origin entries and finally advances lastPushedLocalSeq to 250.
+        val recovered = LanSyncCoordinator.syncTarget(store, journal, relay, target, "self", "secret123456", 2100L)
+        assertEquals(50, recovered.pushed)
+        assertEquals(250L, journal.read().peers["relay-rec"]!!.lastPushedLocalSeq)
+        assertEquals(250L, journal.read().peers["relay-rec"]!!.lastPulledSeq)
+        for (i in 1..250) {
+            assertNotNull("Missing recovered entry rec@@@$i", relay.entry("rec@@@$i"))
+        }
     }
 
     @Test
@@ -1025,5 +1161,136 @@ class LanSyncCoordinatorTest {
         assertEquals("LOCAL_STORE_ERROR", localErr.code)
         assertEquals(0, remote.infoCalls)
         assertEquals(0, peer.infoCalls)
+    }
+
+    @Test
+    fun threadInterruptionDuringFinalNetworkIoSurfacesSyncCanceled() {
+        val interruptingIoClient = object : LanSyncCoordinator.RemoteClient {
+            override fun info(baseUrl: String): LanSyncProtocol.NodeInfo {
+                Thread.currentThread().interrupt()
+                throw IOException("SOCKET_INTERRUPTED")
+            }
+
+            override fun pull(baseUrl: String, since: Long, limit: Int, token: String): LanSyncProtocol.ChangesPage {
+                throw AssertionError("Unexpected pull")
+            }
+
+            override fun push(
+                baseUrl: String,
+                request: LanSyncProtocol.PushRequest,
+                token: String
+            ): LanSyncProtocol.PushResponse {
+                throw AssertionError("Unexpected push")
+            }
+        }
+
+        // 1. syncTarget converts IOException on an interrupted thread into SYNC_CANCELED.
+        try {
+            val err = assertThrows(LanSyncCoordinator.Failure::class.java) {
+                LanSyncCoordinator.syncTarget(
+                    FakeLocalStore(),
+                    MemoryJournal(),
+                    interruptingIoClient,
+                    LanSyncCoordinator.Target("http://192.168.1.10:9979", "relay"),
+                    "self",
+                    "secret123456",
+                    1000L
+                )
+            }
+            assertEquals("SYNC_CANCELED", err.code)
+        } finally {
+            Thread.interrupted()
+        }
+
+        // 2. syncHybrid with interruption on the last relay (no P2P fallback) throws SYNC_CANCELED, not NO_REACHABLE_TARGET.
+        try {
+            val err = assertThrows(LanSyncCoordinator.Failure::class.java) {
+                LanSyncCoordinator.syncHybrid(
+                    store = FakeLocalStore(),
+                    journal = MemoryJournal(),
+                    client = interruptingIoClient,
+                    relayUrls = listOf("http://192.168.1.10:9979"),
+                    peerUrls = emptyList(),
+                    allowP2pFallback = false,
+                    selfNodeId = "self",
+                    token = "secret123456",
+                    now = 1000L
+                )
+            }
+            assertEquals("SYNC_CANCELED", err.code)
+        } finally {
+            Thread.interrupted()
+        }
+
+        // 3. syncHybrid with offline relay and interruption on the final peer throws SYNC_CANCELED, not NO_REACHABLE_TARGET.
+        val offlineRelay = FakeRemoteNode(nodeId = "relay-down", online = false)
+        val routingClient = RoutingRemoteClient(
+            mapOf(
+                "http://192.168.1.10:9979" to offlineRelay,
+                "http://192.168.1.20:9978" to interruptingIoClient
+            )
+        )
+        try {
+            val err = assertThrows(LanSyncCoordinator.Failure::class.java) {
+                LanSyncCoordinator.syncHybrid(
+                    store = FakeLocalStore(),
+                    journal = MemoryJournal(),
+                    client = routingClient,
+                    relayUrls = listOf("http://192.168.1.10:9979"),
+                    peerUrls = listOf("http://192.168.1.20:9978"),
+                    allowP2pFallback = true,
+                    selfNodeId = "self",
+                    token = "secret123456",
+                    now = 1000L
+                )
+            }
+            assertEquals("SYNC_CANCELED", err.code)
+        } finally {
+            Thread.interrupted()
+        }
+
+        // 4. syncHybrid with non-fatal Failure thrown while thread becomes interrupted on final peer throws SYNC_CANCELED.
+        val interruptingFailureClient = object : LanSyncCoordinator.RemoteClient {
+            override fun info(baseUrl: String): LanSyncProtocol.NodeInfo {
+                Thread.currentThread().interrupt()
+                throw LanSyncCoordinator.Failure("HTTP_503")
+            }
+
+            override fun pull(baseUrl: String, since: Long, limit: Int, token: String): LanSyncProtocol.ChangesPage {
+                throw AssertionError("Unexpected pull")
+            }
+
+            override fun push(
+                baseUrl: String,
+                request: LanSyncProtocol.PushRequest,
+                token: String
+            ): LanSyncProtocol.PushResponse {
+                throw AssertionError("Unexpected push")
+            }
+        }
+        val routingClient2 = RoutingRemoteClient(
+            mapOf(
+                "http://192.168.1.10:9979" to offlineRelay,
+                "http://192.168.1.20:9978" to interruptingFailureClient
+            )
+        )
+        try {
+            val err = assertThrows(LanSyncCoordinator.Failure::class.java) {
+                LanSyncCoordinator.syncHybrid(
+                    store = FakeLocalStore(),
+                    journal = MemoryJournal(),
+                    client = routingClient2,
+                    relayUrls = listOf("http://192.168.1.10:9979"),
+                    peerUrls = listOf("http://192.168.1.20:9978"),
+                    allowP2pFallback = true,
+                    selfNodeId = "self",
+                    token = "secret123456",
+                    now = 1000L
+                )
+            }
+            assertEquals("SYNC_CANCELED", err.code)
+        } finally {
+            Thread.interrupted()
+        }
     }
 }

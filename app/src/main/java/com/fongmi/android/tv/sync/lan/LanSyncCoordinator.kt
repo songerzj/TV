@@ -164,7 +164,9 @@ object LanSyncCoordinator {
                 if (outcome != null) return outcome
             } catch (e: Failure) {
                 if (isFatalRelayFailure(e.code)) throw e
+                checkNotCanceled()
             } catch (_: IOException) {
+                checkNotCanceled()
                 // Relay unreachable; try next configured/discovered relay or fall back to P2P.
             }
         }
@@ -205,7 +207,9 @@ object LanSyncCoordinator {
                 totalPushed += outcome.pushed
             } catch (e: Failure) {
                 if (isFatalPeerFailure(e.code)) throw e
+                checkNotCanceled()
             } catch (_: IOException) {
+                checkNotCanceled()
                 // Unreachable peer; continue to remaining discovered peers.
             }
         }
@@ -250,7 +254,7 @@ object LanSyncCoordinator {
         if (target.nodeId.isNotEmpty() && target.nodeId == selfNodeId) throw Failure(CODE_SELF_TARGET)
 
         // 1. Preflight /info validation.
-        val info = client.info(target.baseUrl)
+        val info = callRemote { client.info(target.baseUrl) }
         if (info.protocol != LanSyncProtocol.PROTOCOL) throw Failure(CODE_PROTOCOL_MISMATCH)
         if (info.nodeId == selfNodeId) throw Failure(CODE_SELF_TARGET)
         if (!info.authRequired || !LanSyncProtocol.tokenMatches(expectedGroupHash, info.groupHash)) {
@@ -284,7 +288,7 @@ object LanSyncCoordinator {
                 if (++pagesFetched > MAX_PULL_PAGES) {
                     throw Failure(CODE_PROTOCOL_MISMATCH, "PULL_PAGE_LIMIT_EXCEEDED")
                 }
-                val page = client.pull(target.baseUrl, since, PULL_LIMIT, token)
+                val page = callRemote { client.pull(target.baseUrl, since, PULL_LIMIT, token) }
                 if (page.nodeId.isNotEmpty() && page.nodeId != targetNodeId) {
                     throw Failure(CODE_PROTOCOL_MISMATCH, "NODE_ID_MISMATCH")
                 }
@@ -381,51 +385,47 @@ object LanSyncCoordinator {
         var pushed = 0
         if (toPush.isNotEmpty()) {
             val batches = chunkPushBatches(selfNodeId, toPush)
+            val startedFromZero = cursor.lastPushedLocalSeq == 0L
+            val lastSameOriginBatchIndex = if (startedFromZero) {
+                batches.indexOfLast { batch -> batch.any { it.originNodeId == targetNodeId } }
+            } else {
+                -1
+            }
             for (batchIndex in batches.indices) {
-                checkNotCanceled()
                 val batch = batches[batchIndex]
                 val request = LanSyncProtocol.PushRequest(
                     protocol = LanSyncProtocol.PROTOCOL,
                     fromNodeId = selfNodeId,
                     entries = batch.map { it.entry }
                 )
-                val response = client.push(target.baseUrl, request, token)
+                val response = callRemote { client.push(target.baseUrl, request, token) }
                 if (response.nodeId != targetNodeId) {
                     throw Failure(CODE_PROTOCOL_MISMATCH, "NODE_ID_MISMATCH")
                 }
                 pushed += response.accepted
 
+                if (response.epoch != cursor.epoch) {
+                    cursor = LanSyncJournal.PeerCursor(response.epoch, 0L, 0L)
+                    state.peers[targetNodeId] = cursor
+                    runLocalStore { journal.write(state) }
+                    break
+                }
+
                 val batchLastSeq = batch.last().seq
-                val nextPushedSeq = if (batchIndex == batches.lastIndex) {
-                    maxOf(batchLastSeq, state.latestSeq)
-                } else {
-                    batchLastSeq
+                val nextPushedSeq = when {
+                    startedFromZero && batchIndex < lastSameOriginBatchIndex -> 0L
+                    batchIndex == batches.lastIndex -> maxOf(batchLastSeq, state.latestSeq)
+                    else -> batchLastSeq
                 }
                 val expectedLatestSeq = cursor.lastPulledSeq + response.accepted.toLong()
-                var stopAfterWipe = false
-                cursor = if (response.epoch == cursor.epoch) {
-                    val nextPulledSeq = if (response.latestSeq == expectedLatestSeq) {
-                        response.latestSeq
-                    } else {
-                        cursor.lastPulledSeq
-                    }
-                    LanSyncJournal.PeerCursor(cursor.epoch, nextPulledSeq, nextPushedSeq)
-                } else if (response.latestSeq >= expectedLatestSeq) {
-                    val nextPulledSeq = if (response.latestSeq == expectedLatestSeq) {
-                        response.latestSeq
-                    } else {
-                        0L
-                    }
-                    LanSyncJournal.PeerCursor(response.epoch, nextPulledSeq, nextPushedSeq)
-                } else if (cursor.lastPushedLocalSeq == 0L && pulledBestById.isEmpty()) {
-                    LanSyncJournal.PeerCursor(response.epoch, 0L, nextPushedSeq)
+                val nextPulledSeq = if (response.latestSeq == expectedLatestSeq) {
+                    response.latestSeq
                 } else {
-                    stopAfterWipe = true
-                    LanSyncJournal.PeerCursor(response.epoch, 0L, 0L)
+                    cursor.lastPulledSeq
                 }
+                cursor = LanSyncJournal.PeerCursor(cursor.epoch, nextPulledSeq, nextPushedSeq)
                 state.peers[targetNodeId] = cursor
                 runLocalStore { journal.write(state) }
-                if (stopAfterWipe) break
             }
         }
 
@@ -523,6 +523,20 @@ object LanSyncCoordinator {
     private fun checkNotCanceled() {
         if (Thread.currentThread().isInterrupted) {
             throw Failure(CODE_SYNC_CANCELED)
+        }
+    }
+
+    private inline fun <T> callRemote(block: () -> T): T {
+        checkNotCanceled()
+        return try {
+            block()
+        } catch (e: Failure) {
+            if (e.code == CODE_SYNC_CANCELED) throw e
+            checkNotCanceled()
+            throw e
+        } catch (e: IOException) {
+            checkNotCanceled()
+            throw e
         }
     }
 
