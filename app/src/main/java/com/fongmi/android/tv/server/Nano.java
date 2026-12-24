@@ -8,6 +8,7 @@ import com.fongmi.android.tv.server.process.Action;
 import com.fongmi.android.tv.server.process.Cache;
 import com.fongmi.android.tv.server.process.CalendarAccount;
 import com.fongmi.android.tv.server.process.Diagnostics;
+import com.fongmi.android.tv.server.process.LanSyncProcess;
 import com.fongmi.android.tv.server.process.Local;
 import com.fongmi.android.tv.server.process.Log;
 import com.fongmi.android.tv.server.process.Media;
@@ -29,6 +30,7 @@ public class Nano extends NanoHTTPD {
     private static final String INDEX = "index.html";
     private final Diagnostics diagnostics = new Diagnostics();
     private final CalendarAccount accounts = new CalendarAccount();
+    private final LanSyncProcess lanSync = new LanSyncProcess();
 
     private List<Process> process;
 
@@ -72,6 +74,7 @@ public class Nano extends NanoHTTPD {
         Map<String, String> files = new HashMap<>();
         if (diagnostics.isRequest(session, url)) return diagnostics.doResponse(session, url, files);
         if (accounts.isRequest(session, url)) return accounts.doResponse(session, url, files);
+        if (lanSync.isRequest(session, url)) return lanSync.doResponse(session, url, files);
         if (session.getMethod() == Method.POST) parse(session, files);
         if (url.startsWith("/tvbus")) return ok(LiveConfig.getResp());
         if (url.startsWith("/device")) return ok(Device.get().toString());
