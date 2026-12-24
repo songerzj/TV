@@ -1,0 +1,914 @@
+package com.fongmi.android.tv.sync.lan
+
+import android.content.SharedPreferences
+import com.fongmi.android.tv.bean.Config
+import com.fongmi.android.tv.bean.History
+import com.fongmi.android.tv.sync.SyncDocument
+import com.google.gson.JsonObject
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class LanHistoryStoreTest {
+
+    private val scopeA = SyncDocument.scope(0, "https://example.com/sub.json")
+    private val scopeB = SyncDocument.scope(0, "https://example.com/other.json")
+
+    @Test
+    fun normalizeRelayUrlAcceptsLocalHttpAndRejectsPublicOrHttpsOrCreds() {
+        assertEquals("", LanSyncSettings.normalizeRelayUrl("   "))
+        assertEquals("http://192.168.1.10:9979", LanSyncSettings.normalizeRelayUrl("192.168.1.10"))
+        assertEquals("http://192.168.1.10:9981", LanSyncSettings.normalizeRelayUrl("http://192.168.1.10:9981/"))
+        assertThrows(IllegalArgumentException::class.java) { LanSyncSettings.normalizeRelayUrl("http://8.8.8.8:9979") }
+        assertThrows(IllegalArgumentException::class.java) { LanSyncSettings.normalizeRelayUrl("https://192.168.1.10:9979") }
+        assertThrows(IllegalArgumentException::class.java) { LanSyncSettings.normalizeRelayUrl("http://u:p@192.168.1.10:9979") }
+    }
+
+    @Test
+    fun normalizeRelayUrlHandlesIpv6EdgeCasesAndRejectsInvalidSchemesPortsPaths() {
+        assertEquals("", LanSyncSettings.normalizeRelayUrl(""))
+        assertEquals("http://127.0.0.1:9979", LanSyncSettings.normalizeRelayUrl(" 127.0.0.1 "))
+        assertEquals("http://10.0.0.5:8080", LanSyncSettings.normalizeRelayUrl("HTTP://10.0.0.5:8080/"))
+        assertEquals("http://172.16.1.2:9979", LanSyncSettings.normalizeRelayUrl("172.16.1.2/"))
+        assertEquals("http://169.254.1.9:9979", LanSyncSettings.normalizeRelayUrl("169.254.1.9"))
+        assertEquals("http://[::1]:9979", LanSyncSettings.normalizeRelayUrl("[::1]"))
+        assertEquals("http://[::1]:9981", LanSyncSettings.normalizeRelayUrl("http://[::1]:9981/"))
+        assertEquals("http://[fd00::1]:9979", LanSyncSettings.normalizeRelayUrl("http://[FD00::1]"))
+        assertEquals("http://[fe80::1]:9979", LanSyncSettings.normalizeRelayUrl("[fe80::1]:9979"))
+        assertEquals("http://[::ffff:192.168.1.10]:9979", LanSyncSettings.normalizeRelayUrl("[::ffff:192.168.1.10]"))
+
+        for (bad in listOf(
+            "/",
+            "http://",
+            "ftp://192.168.1.10:9979",
+            "ws://192.168.1.10:9979",
+            "http://localhost:9979",
+            "http://relay.local:9979",
+            "http://0.0.0.0:9979",
+            "http://192.168.1.10:0",
+            "http://192.168.1.10:65536",
+            "http://192.168.1.10:",
+            "http://[::1]:",
+            "http://192.168.1.10:9979/lan-sync",
+            "http://192.168.1.10:9979//",
+            "http://192.168.1.10:9979?a=1",
+            "http://192.168.1.10:9979?",
+            "http://192.168.1.10:9979#frag",
+            "http://192.168.1.10:9979#",
+            "http://@192.168.1.10:9979",
+            "http://[2001:4860:4860::8888]:9979",
+            "http://[::ffff:8.8.8.8]:9979",
+            "http://192.168.1.10\n:9979",
+            "http://192.168.1.10:9979\u0000",
+            "http://192.168.1.10 :9979"
+        )) {
+            val error = assertThrows(bad, IllegalArgumentException::class.java) {
+                LanSyncSettings.normalizeRelayUrl(bad)
+            }
+            assertEquals(bad, "INVALID_RELAY_URL", error.message)
+        }
+    }
+
+    @Test
+    fun optionsValidationGroupHashAndFingerprintWorkPureJvm() {
+        val validWithRelay = LanSyncSettings.Options(true, "192.168.1.10", " ab3k9xqp4mtz ", true)
+        val canonicalEquivalent = LanSyncSettings.Options(true, "http://192.168.1.10:9979/", "ab3k9xqp4mtz", true)
+        assertTrue(validWithRelay.isValid())
+        assertEquals(LanSyncProtocol.groupHash("ab3k9xqp4mtz"), validWithRelay.groupHash())
+        assertEquals(validWithRelay.fingerprint(), canonicalEquivalent.fingerprint())
+
+        val validAutoDiscover = LanSyncSettings.Options(true, "", "ab3k9xqp4mtz", false)
+        assertTrue(validAutoDiscover.isValid())
+        assertNotEquals(validWithRelay.fingerprint(), validAutoDiscover.fingerprint())
+
+        assertFalse(LanSyncSettings.Options(false, "", "ab3k9xqp4mtz", true).isValid())
+        assertFalse(LanSyncSettings.Options(true, "192.168.1.10", "   ", true).isValid())
+        assertFalse(LanSyncSettings.Options(true, "http://8.8.8.8:9979", "ab3k9xqp4mtz", true).isValid())
+    }
+
+    @Test
+    fun settingsPersistenceValidatesCommitsReusesWebDavNodeIdAndTracksStatus() {
+        val lanPrefs = FakeSharedPreferences()
+        val webdavPrefs = FakeSharedPreferences()
+
+        // Defaults on fresh prefs
+        val initial = LanSyncSettings.readOptions(lanPrefs)
+        assertFalse(initial.enabled)
+        assertEquals("", initial.relayUrl)
+        assertEquals("", initial.token)
+        assertTrue(initial.allowP2pFallback)
+
+        // Saving enabled without token throws TOKEN_REQUIRED
+        val tokenErr = assertThrows(IllegalArgumentException::class.java) {
+            LanSyncSettings.saveOptions(lanPrefs, LanSyncSettings.Options(true, "192.168.1.10", "  ", true))
+        }
+        assertEquals("TOKEN_REQUIRED", tokenErr.message)
+
+        // Saving invalid relay URL throws INVALID_RELAY_URL
+        val urlErr = assertThrows(IllegalArgumentException::class.java) {
+            LanSyncSettings.saveOptions(lanPrefs, LanSyncSettings.Options(true, "https://192.168.1.10:9979", "secret123", true))
+        }
+        assertEquals("INVALID_RELAY_URL", urlErr.message)
+
+        // Saving disabled with blank token succeeds
+        LanSyncSettings.saveOptions(lanPrefs, LanSyncSettings.Options(false, "", "", false))
+        assertEquals(LanSyncSettings.Options(false, "", "", false), LanSyncSettings.readOptions(lanPrefs))
+
+        // Saving enabled normalizes relayUrl and trims token
+        LanSyncSettings.saveOptions(lanPrefs, LanSyncSettings.Options(true, "192.168.1.10/", " secret123 ", true))
+        val saved = LanSyncSettings.readOptions(lanPrefs)
+        assertEquals(LanSyncSettings.Options(true, "http://192.168.1.10:9979", "secret123", true), saved)
+
+        // Commit failure throws SETTINGS_SAVE_FAILED
+        lanPrefs.failCommits = true
+        val saveErr = assertThrows(IllegalStateException::class.java) {
+            LanSyncSettings.saveOptions(lanPrefs, saved.copy(allowP2pFallback = false))
+        }
+        assertEquals("SETTINGS_SAVE_FAILED", saveErr.message)
+        lanPrefs.failCommits = false
+
+        // Status recording and clearing
+        val outcome = LanSyncCoordinator.SyncOutcome(
+            mode = LanSyncCoordinator.Mode.RELAY,
+            targetNodeId = "relay-1",
+            targetName = "Home-PC",
+            updated = 3,
+            deleted = 1,
+            skipped = 2,
+            pushed = 4
+        )
+        LanSyncSettings.writeSuccess(lanPrefs, outcome, 123456L)
+        assertEquals(
+            LanSyncSettings.LastStatus(123456L, "RELAY", "Home-PC", 3, 1, 2, ""),
+            LanSyncSettings.readLastStatus(lanPrefs)
+        )
+
+        LanSyncSettings.writeError(lanPrefs, "AUTH_MISMATCH", 200000L)
+        assertEquals(
+            LanSyncSettings.LastStatus(200000L, "", "", 0, 0, 0, "AUTH_MISMATCH"),
+            LanSyncSettings.readLastStatus(lanPrefs)
+        )
+
+        // Cached relay URL validates & clears on blank or token/group change
+        LanSyncSettings.writeCachedRelayUrl(lanPrefs, "192.168.1.20")
+        assertEquals("http://192.168.1.20:9979", LanSyncSettings.readCachedRelayUrl(lanPrefs))
+        assertThrows(IllegalArgumentException::class.java) {
+            LanSyncSettings.writeCachedRelayUrl(lanPrefs, "http://8.8.8.8:9979")
+        }
+        LanSyncSettings.saveOptions(lanPrefs, saved.copy(token = "different-secret"))
+        assertEquals("", LanSyncSettings.readCachedRelayUrl(lanPrefs))
+        assertEquals(LanSyncSettings.LastStatus.EMPTY, LanSyncSettings.readLastStatus(lanPrefs))
+
+        LanSyncSettings.writeCachedRelayUrl(lanPrefs, "192.168.1.21:9981/")
+        assertEquals("http://192.168.1.21:9981", LanSyncSettings.readCachedRelayUrl(lanPrefs))
+        LanSyncSettings.writeCachedRelayUrl(lanPrefs, "   ")
+        assertEquals("", LanSyncSettings.readCachedRelayUrl(lanPrefs))
+
+        LanSyncSettings.writeSuccess(lanPrefs, outcome, 300000L)
+        LanSyncSettings.clearStatus(lanPrefs)
+        assertEquals(LanSyncSettings.LastStatus.EMPTY, LanSyncSettings.readLastStatus(lanPrefs))
+
+        // nodeId reuses existing webdav-sync device UUID and stays stable afterwards
+        webdavPrefs.edit().putString("device", "webdav-uuid-1234").commit()
+        val adopted = LanSyncSettings.resolveNodeId(lanPrefs, webdavPrefs)
+        assertEquals("webdav-uuid-1234", adopted)
+        webdavPrefs.edit().putString("device", "webdav-uuid-changed").commit()
+        assertEquals("webdav-uuid-1234", LanSyncSettings.resolveNodeId(lanPrefs, webdavPrefs))
+
+        // nodeId generates and persists a stable UUID when webdav-sync has none
+        val freshLan = FakeSharedPreferences()
+        val freshWebdav = FakeSharedPreferences()
+        val generated = LanSyncSettings.resolveNodeId(freshLan, freshWebdav)
+        assertTrue(generated.isNotEmpty())
+        assertEquals(generated, LanSyncSettings.resolveNodeId(freshLan, freshWebdav))
+        freshWebdav.edit().putString("device", "later-webdav-id").commit()
+        assertEquals(generated, LanSyncSettings.resolveNodeId(freshLan, freshWebdav))
+
+        // nodeId throws DEVICE_ID_SAVE_FAILED when commit fails
+        val brokenLan = FakeSharedPreferences().apply { failCommits = true }
+        val idErr = assertThrows(IllegalStateException::class.java) {
+            LanSyncSettings.resolveNodeId(brokenLan, FakeSharedPreferences())
+        }
+        assertEquals("DEVICE_ID_SAVE_FAILED", idErr.message)
+    }
+
+    @Test
+    fun exportStripsDeviceLocalMediaRefAndNonPortablePoster() {
+        val h = History().apply {
+            key = "s@@@1"; vodName = "剧"; vodPic = "https://a:b@img.test/p.jpg"; vodFlag = "f1"; vodRemarks = "第1集"
+            createTime = 100L; position = 50L; duration = 1000L; mediaRef = "source:1:s:1"; mediaSeason = 1; mediaEpisode = 1
+        }
+        val entry = LanHistoryMapper.toEntry(h, scopeA)
+        assertFalse(entry.value.has("mediaRef"))
+        assertFalse(entry.value.has("vodPic"))
+        assertEquals(1, entry.value.get("mediaEpisode").asInt)
+        assertEquals(1, entry.value.get("mediaSeason").asInt)
+        assertEquals(100L, entry.revision)
+        assertEquals("", entry.device)
+        assertFalse(entry.deleted)
+    }
+
+    @Test
+    fun exportIncludesPortableLibraryFieldsZeroSeasonAndClampsRevision() {
+        val h = History().apply {
+            key = "s@@@2"
+            vodName = "测试剧"
+            vodPic = "https://img.test/poster.jpg?w=300"
+            vodFlag = "线路1"
+            vodRemarks = "SP1"
+            createTime = 0L
+            position = 200L
+            duration = 2000L
+            opening = 90_000L
+            ending = 120_000L
+            openingSource = "manual"
+            endingSource = "auto"
+            mediaRef = "tmdb:tv:12345"
+            mediaSeason = 0
+            mediaEpisode = 0
+            isEpisodeLabelGenerated = true
+        }
+        val entry = LanHistoryMapper.toEntry(h, scopeA)
+        assertEquals(1L, entry.revision)
+        assertEquals("https://img.test/poster.jpg?w=300", entry.value.get("vodPic").asString)
+        assertEquals("tmdb:tv:12345", entry.value.get("mediaRef").asString)
+        assertEquals(0, entry.value.get("mediaSeason").asInt)
+        assertEquals(0, entry.value.get("mediaEpisode").asInt)
+        assertTrue(entry.value.get("episodeLabelGenerated").asBoolean)
+        assertEquals(90_000L, entry.value.get("opening").asLong)
+        assertEquals(120_000L, entry.value.get("ending").asLong)
+        assertEquals("manual", entry.value.get("openingSource").asString)
+        assertEquals("auto", entry.value.get("endingSource").asString)
+
+        val negativeCoords = History().apply {
+            key = "s@@@3"
+            createTime = 50L
+            position = 10L
+            duration = 100L
+            mediaSeason = -1
+            mediaEpisode = -2
+            vodPic = "https://img.test/p.jpg?token=secret"
+        }
+        val negEntry = LanHistoryMapper.toEntry(negativeCoords, scopeA)
+        assertFalse(negEntry.value.has("mediaSeason"))
+        assertFalse(negEntry.value.has("mediaEpisode"))
+        assertFalse(negEntry.value.has("vodPic"))
+    }
+
+    @Test
+    fun mobileEpisodeAdvanceClearsStaleTvMediaSeasonAndEpisodeWhileKeepingPortableMediaRef() {
+        val local = History().apply {
+            key = "s@@@1"; cid = 2; vodName = "剧"; vodFlag = "f1"; vodRemarks = "第03集"
+            position = 300L; duration = 1000L; speed = 1.5f; scale = 2; episodeUrl = "http://old"
+            mediaRef = "tmdb:tv:12345"; mediaSeason = 1; mediaEpisode = 3
+            isRevSort = true; isRevPlay = true; isEpisodeLabelGenerated = true
+        }
+        val mobileAdvance = LanHistoryEntry(
+            scopeA, "s@@@1", 500L, "phone", false,
+            JsonObject().apply {
+                addProperty("vodName", "剧")
+                addProperty("vodFlag", "f1")
+                addProperty("vodRemarks", "第05集")
+                addProperty("createTime", 500L)
+                addProperty("position", 120L)
+                addProperty("duration", 1000L)
+            }
+        )
+        val merged = LanHistoryMapper.mergeIntoLocal(mobileAdvance, local, 2)
+        assertEquals("tmdb:tv:12345", merged.mediaRef)
+        assertNull(merged.mediaSeason)
+        assertNull(merged.mediaEpisode)
+        assertFalse(merged.isEpisodeLabelGenerated)
+        assertEquals(1.5f, merged.speed, 0.001f)
+        assertEquals(2, merged.scale)
+        assertTrue(merged.isRevSort)
+        assertTrue(merged.isRevPlay)
+        assertEquals("", merged.episodeUrl)
+    }
+
+    @Test
+    fun mobileSameEpisodePositionSeekPreservesLocalTvMediaSeasonAndEpisode() {
+        val local = History().apply {
+            key = "s@@@1"; cid = 2; vodName = "剧"; vodFlag = "f1"; vodRemarks = "第03集"
+            position = 300L; duration = 1000L; mediaRef = "tmdb:tv:12345"; mediaSeason = 1; mediaEpisode = 3
+            isEpisodeLabelGenerated = true
+        }
+        val mobileSeek = LanHistoryEntry(
+            scopeA, "s@@@1", 500L, "phone", false,
+            JsonObject().apply {
+                addProperty("vodName", "剧")
+                addProperty("vodFlag", "f1")
+                addProperty("vodRemarks", "第03集")
+                addProperty("createTime", 500L)
+                addProperty("position", 700L)
+                addProperty("duration", 1000L)
+            }
+        )
+        val merged = LanHistoryMapper.mergeIntoLocal(mobileSeek, local, 2)
+        assertEquals("tmdb:tv:12345", merged.mediaRef)
+        assertEquals(1, merged.mediaSeason)
+        assertEquals(3, merged.mediaEpisode)
+        assertTrue(merged.isEpisodeLabelGenerated)
+        assertEquals(700L, merged.position)
+        assertEquals("", merged.episodeUrl)
+    }
+
+    @Test
+    fun mergeHandlesFlagChangeNonPortableLocalMediaRefAndExplicitIncomingLibraryFields() {
+        // Flag change with same remarks still clears stale mediaSeason/mediaEpisode
+        val local = History().apply {
+            key = "s@@@1"; cid = 2; vodName = "剧"; vodFlag = "线路1"; vodRemarks = "第03集"
+            position = 300L; duration = 1000L; mediaRef = "source:2:s:1"; mediaSeason = 1; mediaEpisode = 3
+            isEpisodeLabelGenerated = true
+        }
+        val flagSwitch = LanHistoryEntry(
+            scopeA, "s@@@1", 500L, "phone", false,
+            JsonObject().apply {
+                addProperty("vodName", "剧")
+                addProperty("vodFlag", "线路2")
+                addProperty("vodRemarks", "第03集")
+                addProperty("createTime", 500L)
+                addProperty("position", 100L)
+                addProperty("duration", 1000L)
+            }
+        )
+        val switched = LanHistoryMapper.mergeIntoLocal(flagSwitch, local, 2)
+        assertEquals("", switched.mediaRef) // Non-portable local mediaRef cleared to null (getter returns "")
+        assertNull(switched.mediaSeason)
+        assertNull(switched.mediaEpisode)
+        assertTrue(switched.isEpisodeLabelGenerated) // vodRemarks unchanged
+
+        // Explicit incoming TV Library fields apply cleanly even on new local row (local == null)
+        val tvEntry = LanHistoryEntry(
+            scopeA, "s@@@9", 900L, "living-tv", false,
+            JsonObject().apply {
+                addProperty("vodName", "新剧")
+                addProperty("vodFlag", "f1")
+                addProperty("vodRemarks", "第02集")
+                addProperty("createTime", 900L)
+                addProperty("position", 450L)
+                addProperty("duration", 2400L)
+                addProperty("mediaRef", "tmdb:tv:99999")
+                addProperty("mediaSeason", 2)
+                addProperty("mediaEpisode", 2)
+                addProperty("episodeLabelGenerated", true)
+            }
+        )
+        val created = LanHistoryMapper.mergeIntoLocal(tvEntry, null, 7)
+        assertEquals("s@@@9", created.key)
+        assertEquals(7, created.cid)
+        assertEquals("tmdb:tv:99999", created.mediaRef)
+        assertEquals(2, created.mediaSeason)
+        assertEquals(2, created.mediaEpisode)
+        assertTrue(created.isEpisodeLabelGenerated)
+        assertEquals(1f, created.speed, 0.001f)
+        assertEquals(-1, created.scale)
+        assertEquals("", created.episodeUrl)
+
+        // Tombstone cannot be merged into local History
+        assertThrows(IllegalArgumentException::class.java) {
+            LanHistoryMapper.mergeIntoLocal(tvEntry.tombstone(1000L, "tv"), created, 7)
+        }
+    }
+
+    @Test
+    fun storeSnapshotOnlyIncludesVodConfigsAndApplyEnforcesGuardsAndLockCapture() {
+        val backend = FakeHistoryBackend()
+        backend.configs.add(config(id = 1, type = 0, url = "https://example.com/sub.json", time = 100L))
+        backend.configs.add(config(id = 2, type = 0, url = "https://example.com/other.json", time = 200L))
+        backend.configs.add(config(id = 3, type = 1, url = "https://example.com/live.m3u", time = 300L))
+
+        val existing = History().apply {
+            key = "s@@@1"; cid = 1; vodName = "剧A"; vodFlag = "f1"; vodRemarks = "第01集"
+            createTime = 100L; position = 50L; duration = 1000L; episodeUrl = "http://ep1"
+            mediaRef = "tmdb:tv:12345"; mediaSeason = 1; mediaEpisode = 1
+        }
+        val otherCidCollision = History().apply {
+            key = "s@@@collide"; cid = 2; vodName = "订阅B的剧"; vodFlag = "f1"; vodRemarks = "第01集"
+            createTime = 100L; position = 80L; duration = 1000L
+        }
+        val liveOrphan = History().apply {
+            key = "live@@@1"; cid = 3; vodName = "非点播"; createTime = 100L; position = 10L; duration = 100L
+        }
+        val missingCidOrphan = History().apply {
+            key = "orphan@@@1"; cid = 99; vodName = "孤儿"; createTime = 100L; position = 10L; duration = 100L
+        }
+        backend.insertOrUpdateHistory(existing)
+        backend.insertOrUpdateHistory(otherCidCollision)
+        backend.insertOrUpdateHistory(liveOrphan)
+        backend.insertOrUpdateHistory(missingCidOrphan)
+
+        var isAllowed = true
+        val store = LanHistoryStore(backend) { isAllowed }
+
+        // Snapshot includes only type==0 VOD rows
+        val before = store.snapshot()
+        assertEquals(2, before.entries.size)
+        val id1 = LanHistoryMapper.toEntry(existing, scopeA).id()
+        val idCollideB = LanHistoryMapper.toEntry(otherCidCollision, scopeB).id()
+        assertTrue(before.entries.containsKey(id1))
+        assertTrue(before.entries.containsKey(idCollideB))
+
+        // Concurrent modification between snapshot and apply must cause skip
+        val concurrentTarget = History().apply {
+            key = "s@@@concurrent"; cid = 1; vodName = "并发剧"; vodFlag = "f1"; vodRemarks = "第01集"
+            createTime = 100L; position = 200L; duration = 1000L; speed = 1.0f
+        }
+        backend.insertOrUpdateHistory(concurrentTarget)
+        val snap2 = store.snapshot()
+        val idConcurrent = LanHistoryMapper.toEntry(concurrentTarget, scopeA).id()
+
+        // Mutate local-only field (speed) mid-flight to prove full-row fingerprint detection!
+        backend.histories["s@@@concurrent"] = concurrentTarget.copy().apply { speed = 2.0f }
+
+        // Prepare winners:
+        // 1) update existing s@@@1
+        val updateExisting = LanHistoryEntry(
+            scopeA, "s@@@1", 500L, "phone", false,
+            JsonObject().apply {
+                addProperty("vodName", "剧A")
+                addProperty("vodFlag", "f1")
+                addProperty("vodRemarks", "第02集")
+                addProperty("createTime", 500L)
+                addProperty("position", 120L)
+                addProperty("duration", 1000L)
+            }
+        )
+        // 2) insert new s@@@new
+        val insertNew = LanHistoryEntry(
+            scopeA, "s@@@new", 600L, "phone", false,
+            JsonObject().apply {
+                addProperty("vodName", "新剧")
+                addProperty("createTime", 600L)
+                addProperty("position", 300L)
+                addProperty("duration", 1500L)
+            }
+        )
+        // 3) update concurrently modified s@@@concurrent -> must skip!
+        val updateConcurrent = LanHistoryEntry(
+            scopeA, "s@@@concurrent", 700L, "phone", false,
+            JsonObject().apply {
+                addProperty("vodName", "并发剧")
+                addProperty("vodFlag", "f1")
+                addProperty("vodRemarks", "第01集")
+                addProperty("createTime", 700L)
+                addProperty("position", 500L)
+                addProperty("duration", 1000L)
+            }
+        )
+        // 4) cross-cid primary-key collision (scopeA wants key "s@@@collide" owned by cid=2!) -> must skip!
+        val collideEntry = LanHistoryEntry(
+            scopeA, "s@@@collide", 800L, "phone", false,
+            JsonObject().apply {
+                addProperty("vodName", "冲突剧")
+                addProperty("createTime", 800L)
+                addProperty("position", 10L)
+                addProperty("duration", 100L)
+            }
+        )
+        // 5) unknown scope -> must skip!
+        val unknownScopeEntry = LanHistoryEntry(
+            SyncDocument.scope(0, "https://unknown.example/sub.json"), "s@@@u", 800L, "phone", false,
+            JsonObject().apply {
+                addProperty("vodName", "未知源")
+                addProperty("createTime", 800L)
+                addProperty("position", 10L)
+                addProperty("duration", 100L)
+            }
+        )
+        // 6) delete already absent row -> settled, deleted == 0
+        val deleteMissing = LanHistoryEntry(scopeA, "s@@@missing", 900L, "phone", true, JsonObject())
+
+        // Inject a post-transaction mutation right after block() completes (simulating a player write right after DB lock release)
+        backend.afterTransactionOnce = {
+            backend.histories["s@@@1"] = backend.histories["s@@@1"]!!.copy().apply { position = 999L }
+        }
+
+        val applied = store.apply(
+            listOf(updateExisting, insertNew, updateConcurrent, collideEntry, unknownScopeEntry, deleteMissing),
+            snap2
+        )
+
+        assertEquals(2, applied.updated)
+        assertEquals(0, applied.deleted)
+        assertEquals(3, applied.skipped)
+        assertTrue(updateExisting.id() in applied.settled)
+        assertTrue(insertNew.id() in applied.settled)
+        assertTrue(deleteMissing.id() in applied.settled)
+        assertFalse(idConcurrent in applied.settled)
+        assertFalse(collideEntry.id() in applied.settled)
+        assertFalse(unknownScopeEntry.id() in applied.settled)
+
+        // Post-commit snapshot was captured BEFORE lock release (position == 120L, not 999L!)
+        assertEquals(120L, applied.after.entries[id1]!!.value.get("position").asLong)
+        // Whereas DB now has the post-lock player write 999L!
+        assertEquals(999L, backend.histories["s@@@1"]!!.position)
+        // TV library safety verified in DB
+        assertEquals("tmdb:tv:12345", backend.histories["s@@@1"]!!.mediaRef)
+        assertNull(backend.histories["s@@@1"]!!.mediaSeason)
+        assertNull(backend.histories["s@@@1"]!!.mediaEpisode)
+        assertEquals("", backend.histories["s@@@1"]!!.episodeUrl)
+        // Concurrent edit survived
+        assertEquals(200L, backend.histories["s@@@concurrent"]!!.position)
+        assertEquals(2.0f, backend.histories["s@@@concurrent"]!!.speed, 0.001f)
+        // Collision target owned by cid=2 untouched
+        assertEquals(2, backend.histories["s@@@collide"]!!.cid)
+        assertEquals("订阅B的剧", backend.histories["s@@@collide"]!!.vodName)
+
+        // Delete existing row works cleanly
+        val snap3 = store.snapshot()
+        val deleteNew = insertNew.tombstone(1000L, "phone")
+        val delApplied = store.apply(listOf(deleteNew), snap3)
+        assertEquals(0, delApplied.updated)
+        assertEquals(1, delApplied.deleted)
+        assertEquals(0, delApplied.skipped)
+        assertTrue(deleteNew.id() in delApplied.settled)
+        assertNull(backend.histories["s@@@new"])
+
+        // Identical fingerprint skips redundant DB write (preserving local episodeUrl)
+        backend.histories["s@@@1"] = backend.histories["s@@@1"]!!.copy().apply { episodeUrl = "http://kept" }
+        val snap4 = store.snapshot()
+        val sameEntry = snap4.entries[id1]!!.changed(2000L, "other")
+        val beforeWrites = backend.writeCount
+        val noopApplied = store.apply(listOf(sameEntry), snap4)
+        assertEquals(0, noopApplied.updated)
+        assertEquals(0, noopApplied.deleted)
+        assertEquals(0, noopApplied.skipped)
+        assertTrue(id1 in noopApplied.settled)
+        assertEquals(beforeWrites, backend.writeCount)
+        assertEquals("http://kept", backend.histories["s@@@1"]!!.episodeUrl)
+
+        // allowed() == false aborts with CODE_SYNC_CANCELED and writes nothing
+        isAllowed = false
+        val canceledErr = assertThrows(LanSyncCoordinator.Failure::class.java) {
+            store.apply(listOf(insertNew), snap4)
+        }
+        assertEquals(LanSyncCoordinator.CODE_SYNC_CANCELED, canceledErr.code)
+        assertNull(backend.histories["s@@@new"])
+    }
+
+    @Test
+    fun storePreventsIntraBatchCrossCidKeyCollision() {
+        val backend = FakeHistoryBackend()
+        backend.configs.add(config(id = 1, type = 0, url = "https://example.com/sub.json", time = 100L))
+        backend.configs.add(config(id = 2, type = 0, url = "https://example.com/other.json", time = 200L))
+        val store = LanHistoryStore(backend) { true }
+        val before = store.snapshot()
+
+        val e1 = LanHistoryEntry(
+            scopeA, "shared@@@1", 500L, "phone", false,
+            JsonObject().apply {
+                addProperty("vodName", "源A")
+                addProperty("createTime", 500L)
+                addProperty("position", 10L)
+                addProperty("duration", 100L)
+            }
+        )
+        val e2 = LanHistoryEntry(
+            scopeB, "shared@@@1", 600L, "phone", false,
+            JsonObject().apply {
+                addProperty("vodName", "源B")
+                addProperty("createTime", 600L)
+                addProperty("position", 20L)
+                addProperty("duration", 200L)
+            }
+        )
+        val applied = store.apply(listOf(e1, e2), before)
+        assertEquals(1, applied.updated)
+        assertEquals(1, applied.skipped)
+        assertTrue(e1.id() in applied.settled)
+        assertFalse(e2.id() in applied.settled)
+        assertEquals(1, backend.histories["shared@@@1"]!!.cid)
+        assertEquals("源A", backend.histories["shared@@@1"]!!.vodName)
+
+        // Same-batch upsert for scopeB + tombstone for scopeA on same key succeeds regardless of input order
+        val snapAfter = store.snapshot()
+        val delA = e1.tombstone(700L, "phone")
+        val handoff = store.apply(listOf(e2, delA), snapAfter)
+        assertEquals(1, handoff.deleted)
+        assertEquals(1, handoff.updated)
+        assertEquals(0, handoff.skipped)
+        assertTrue(delA.id() in handoff.settled)
+        assertTrue(e2.id() in handoff.settled)
+        assertEquals(2, backend.histories["shared@@@1"]!!.cid)
+        assertEquals("源B", backend.histories["shared@@@1"]!!.vodName)
+    }
+
+    @Test
+    fun partialSeasonChangeClearsStaleLocalEpisodeNumber() {
+        val local = History().apply {
+            key = "s@@@1"; cid = 1; vodName = "剧"; vodFlag = "f1"; vodRemarks = "第03集"
+            createTime = 100L; position = 300L; duration = 1000L
+            mediaRef = "tmdb:tv:12345"; mediaSeason = 1; mediaEpisode = 3
+        }
+        val seasonOnly = LanHistoryEntry(
+            scopeA, "s@@@1", 500L, "tv-2", false,
+            JsonObject().apply {
+                addProperty("vodName", "剧")
+                addProperty("vodFlag", "f1")
+                addProperty("vodRemarks", "第03集")
+                addProperty("createTime", 500L)
+                addProperty("position", 10L)
+                addProperty("duration", 1000L)
+                addProperty("mediaSeason", 2)
+            }
+        )
+        val merged = LanHistoryMapper.mergeIntoLocal(seasonOnly, local, 1)
+        assertEquals(2, merged.mediaSeason)
+        assertNull(merged.mediaEpisode)
+    }
+
+    @Test
+    fun coordinatorAndHistoryStoreConvergeWithoutEchoOnMobileTvLibraryHandoff() {
+        val token = "ab3k9xqp4mtz"
+        val tvBackend = FakeHistoryBackend().apply {
+            configs.add(config(id = 1, type = 0, url = "https://example.com/sub.json", time = 100L))
+            insertOrUpdateHistory(History().apply {
+                key = "s@@@1"; cid = 1; vodName = "测试剧"; vodFlag = "f1"; vodRemarks = "第03集"
+                createTime = 100L; position = 300L; duration = 1000L
+                mediaRef = "tmdb:tv:12345"; mediaSeason = 1; mediaEpisode = 3
+            })
+        }
+        val tvStore = LanHistoryStore(tvBackend) { true }
+        val tvJournal = InMemoryJournalStore()
+        val relayState = LanSyncJournal.State.empty()
+        val relayClient = InMemoryRelayClient("relay-1", token, relayState)
+        val target = LanSyncCoordinator.Target("http://192.168.1.10:9979", LanSyncCoordinator.ROLE_RELAY)
+
+        // Round 1: TV pushes its TMDB-tagged history to relay
+        val r1 = LanSyncCoordinator.syncTarget(tvStore, tvJournal, relayClient, target, "tv-node", token, 200L)
+        assertEquals(1, r1.pushed)
+        assertEquals(0, r1.updated)
+
+        // Mobile seeks same episode without sending mediaRef/mediaSeason/mediaEpisode
+        val mobileSeek = LanHistoryEntry(
+            scopeA, "s@@@1", 500L, "phone-node", false,
+            JsonObject().apply {
+                addProperty("vodName", "测试剧")
+                addProperty("vodFlag", "f1")
+                addProperty("vodRemarks", "第03集")
+                addProperty("createTime", 500L)
+                addProperty("position", 700L)
+                addProperty("duration", 1000L)
+            }
+        )
+        relayState.applyRemoteWinning(listOf(mobileSeek), "phone-node", 500L)
+
+        // Round 2: TV pulls mobile seek -> position updates to 700, TV library coords preserved!
+        val r2 = LanSyncCoordinator.syncTarget(tvStore, tvJournal, relayClient, target, "tv-node", token, 600L)
+        assertEquals(1, r2.updated)
+        assertEquals(0, r2.pushed)
+        val afterSeek = tvBackend.histories["s@@@1"]!!
+        assertEquals(700L, afterSeek.position)
+        assertEquals("tmdb:tv:12345", afterSeek.mediaRef)
+        assertEquals(1, afterSeek.mediaSeason)
+        assertEquals(3, afterSeek.mediaEpisode)
+
+        // Round 3: No-op round performs zero pull/push and zero local churn (no echo loop!)
+        relayClient.resetCounters()
+        val r3 = LanSyncCoordinator.syncTarget(tvStore, tvJournal, relayClient, target, "tv-node", token, 700L)
+        assertEquals(0, r3.updated + r3.deleted + r3.pushed)
+        assertEquals(0, relayClient.pullCalls)
+        assertEquals(0, relayClient.pushCalls)
+
+        // Mobile advances episode to 第05集 without mediaSeason/mediaEpisode
+        val mobileAdvance = LanHistoryEntry(
+            scopeA, "s@@@1", 900L, "phone-node", false,
+            JsonObject().apply {
+                addProperty("vodName", "测试剧")
+                addProperty("vodFlag", "f1")
+                addProperty("vodRemarks", "第05集")
+                addProperty("createTime", 900L)
+                addProperty("position", 50L)
+                addProperty("duration", 1000L)
+            }
+        )
+        relayState.applyRemoteWinning(listOf(mobileAdvance), "phone-node", 900L)
+
+        // Round 4: TV pulls episode advance -> keeps portable mediaRef, clears stale season/episode!
+        val r4 = LanSyncCoordinator.syncTarget(tvStore, tvJournal, relayClient, target, "tv-node", token, 1000L)
+        assertEquals(1, r4.updated)
+        assertEquals(0, r4.pushed)
+        val afterAdvance = tvBackend.histories["s@@@1"]!!
+        assertEquals("第05集", afterAdvance.vodRemarks)
+        assertEquals(50L, afterAdvance.position)
+        assertEquals("tmdb:tv:12345", afterAdvance.mediaRef)
+        assertNull(afterAdvance.mediaSeason)
+        assertNull(afterAdvance.mediaEpisode)
+    }
+
+    private fun config(id: Int, type: Int, url: String, time: Long): Config = Config().apply {
+        setId(id)
+        setType(type)
+        setUrl(url)
+        setTime(time)
+    }
+
+    private class FakeHistoryBackend : LanHistoryStore.Backend {
+        val configs = ArrayList<Config>()
+        val histories = LinkedHashMap<String, History>()
+        var writeCount = 0
+        var afterTransactionOnce: (() -> Unit)? = null
+
+        override fun runInTransaction(block: () -> Unit) {
+            val backup = LinkedHashMap<String, History>(histories.size)
+            for ((k, v) in histories) backup[k] = v.copy()
+            try {
+                block()
+            } catch (t: Throwable) {
+                histories.clear()
+                histories.putAll(backup)
+                throw t
+            }
+            val hook = afterTransactionOnce
+            afterTransactionOnce = null
+            hook?.invoke()
+        }
+
+        override fun findVodConfigs(): List<Config> =
+            configs.filter { it.type == 0 }.sortedByDescending { it.time }
+
+        override fun findAllHistories(): List<History> =
+            histories.values.map { it.copy() }
+
+        override fun insertOrUpdateHistory(history: History) {
+            writeCount++
+            histories[history.key] = history.copy()
+        }
+
+        override fun deleteHistory(cid: Int, key: String) {
+            val existing = histories[key]
+            if (existing != null && existing.cid == cid) {
+                writeCount++
+                histories.remove(key)
+            }
+        }
+    }
+
+    private class InMemoryJournalStore : LanSyncJournal.Store {
+        private var state = LanSyncJournal.State.empty()
+        override fun read(): LanSyncJournal.State = LanSyncJournal.State.decode(state.encode())
+        override fun write(state: LanSyncJournal.State) {
+            this.state = LanSyncJournal.State.decode(state.encode())
+        }
+    }
+
+    private class InMemoryRelayClient(
+        private val nodeId: String,
+        private val token: String,
+        private val state: LanSyncJournal.State
+    ) : LanSyncCoordinator.RemoteClient {
+        var pullCalls = 0
+        var pushCalls = 0
+
+        fun resetCounters() {
+            pullCalls = 0
+            pushCalls = 0
+        }
+
+        override fun info(baseUrl: String): LanSyncProtocol.NodeInfo = LanSyncProtocol.NodeInfo(
+            protocol = LanSyncProtocol.PROTOCOL,
+            nodeId = nodeId,
+            role = LanSyncCoordinator.ROLE_RELAY,
+            name = "Relay",
+            deviceType = "relay",
+            epoch = state.epoch,
+            latestSeq = state.latestSeq,
+            authRequired = true,
+            groupHash = LanSyncProtocol.groupHash(token)
+        )
+
+        override fun pull(baseUrl: String, since: Long, limit: Int, token: String): LanSyncProtocol.ChangesPage {
+            pullCalls++
+            return state.changesSince(since, limit, nodeId)
+        }
+
+        override fun push(
+            baseUrl: String,
+            request: LanSyncProtocol.PushRequest,
+            token: String
+        ): LanSyncProtocol.PushResponse {
+            pushCalls++
+            val winners = state.applyRemoteWinning(request.entries, request.fromNodeId)
+            return LanSyncProtocol.PushResponse(
+                protocol = LanSyncProtocol.PROTOCOL,
+                nodeId = nodeId,
+                epoch = state.epoch,
+                accepted = winners.size,
+                ignored = request.entries.size - winners.size,
+                latestSeq = state.latestSeq
+            )
+        }
+    }
+
+    private class FakeSharedPreferences : SharedPreferences {
+        private val map = LinkedHashMap<String, Any?>()
+        var failCommits = false
+
+        override fun getAll(): MutableMap<String, *> = LinkedHashMap(map)
+        override fun getString(key: String?, defValue: String?): String? = (map[key] as? String) ?: defValue
+        @Suppress("UNCHECKED_CAST")
+        override fun getStringSet(key: String?, defValues: MutableSet<String>?): MutableSet<String>? =
+            (map[key] as? Set<String>)?.toMutableSet() ?: defValues
+        override fun getInt(key: String?, defValue: Int): Int = (map[key] as? Int) ?: defValue
+        override fun getLong(key: String?, defValue: Long): Long = (map[key] as? Long) ?: defValue
+        override fun getFloat(key: String?, defValue: Float): Float = (map[key] as? Float) ?: defValue
+        override fun getBoolean(key: String?, defValue: Boolean): Boolean = (map[key] as? Boolean) ?: defValue
+        override fun contains(key: String?): Boolean = map.containsKey(key)
+        override fun edit(): SharedPreferences.Editor = FakeEditor()
+        override fun registerOnSharedPreferenceChangeListener(listener: SharedPreferences.OnSharedPreferenceChangeListener?) {}
+        override fun unregisterOnSharedPreferenceChangeListener(listener: SharedPreferences.OnSharedPreferenceChangeListener?) {}
+
+        private inner class FakeEditor : SharedPreferences.Editor {
+            private val staged = LinkedHashMap<String, Any?>()
+            private val removed = HashSet<String>()
+            private var cleared = false
+
+            override fun putString(key: String?, value: String?): SharedPreferences.Editor {
+                if (key != null) {
+                    removed.remove(key)
+                    staged[key] = value
+                }
+                return this
+            }
+
+            override fun putStringSet(key: String?, values: MutableSet<String>?): SharedPreferences.Editor {
+                if (key != null) {
+                    removed.remove(key)
+                    staged[key] = values?.toSet()
+                }
+                return this
+            }
+
+            override fun putInt(key: String?, value: Int): SharedPreferences.Editor {
+                if (key != null) {
+                    removed.remove(key)
+                    staged[key] = value
+                }
+                return this
+            }
+
+            override fun putLong(key: String?, value: Long): SharedPreferences.Editor {
+                if (key != null) {
+                    removed.remove(key)
+                    staged[key] = value
+                }
+                return this
+            }
+
+            override fun putFloat(key: String?, value: Float): SharedPreferences.Editor {
+                if (key != null) {
+                    removed.remove(key)
+                    staged[key] = value
+                }
+                return this
+            }
+
+            override fun putBoolean(key: String?, value: Boolean): SharedPreferences.Editor {
+                if (key != null) {
+                    removed.remove(key)
+                    staged[key] = value
+                }
+                return this
+            }
+
+            override fun remove(key: String?): SharedPreferences.Editor {
+                if (key != null) {
+                    staged.remove(key)
+                    removed.add(key)
+                }
+                return this
+            }
+
+            override fun clear(): SharedPreferences.Editor {
+                cleared = true
+                staged.clear()
+                removed.clear()
+                return this
+            }
+
+            override fun commit(): Boolean {
+                if (failCommits) return false
+                flush()
+                return true
+            }
+
+            override fun apply() {
+                flush()
+            }
+
+            private fun flush() {
+                if (cleared) map.clear()
+                for (k in removed) map.remove(k)
+                for ((k, v) in staged) {
+                    if (v == null) map.remove(k) else map[k] = v
+                }
+            }
+        }
+    }
+}
