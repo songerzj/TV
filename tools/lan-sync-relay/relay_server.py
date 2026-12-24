@@ -4,9 +4,7 @@ from collections.abc import Callable
 import errno
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
-import os
 import socket
-import struct
 import threading
 import time
 from typing import Any
@@ -28,7 +26,6 @@ HEADER_TOKEN = "X-Lan-Sync-Token"
 
 _PATH_INFO = "/lan-sync/v1/info"
 _PATH_CHANGES = "/lan-sync/v1/history/changes"
-_SIO_UDP_CONNRESET = 0x9800000C
 _TRANSIENT_UDP_ERRNOS = frozenset({errno.ECONNRESET, errno.EMSGSIZE, 10040, 10054})
 _CLOSED_SOCKET_ERRNOS = frozenset({errno.EBADF, 10038})
 
@@ -386,11 +383,6 @@ class DiscoveryResponder:
                 except OSError:
                     pass
             sock.bind((self._bind_host, self._requested_port))
-            if os.name == "nt":
-                try:
-                    sock.ioctl(_SIO_UDP_CONNRESET, struct.pack("I", 0))
-                except (AttributeError, OSError):
-                    pass
             sock.settimeout(0.25)
         except BaseException:
             sock.close()

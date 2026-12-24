@@ -2,6 +2,7 @@ import errno
 import hashlib
 import http.client
 import json
+import os
 import signal
 import socket
 import subprocess
@@ -801,6 +802,44 @@ class RelayTests(unittest.TestCase):
                 srv.shutdown()
                 srv.server_close()
                 t.join(timeout=2.0)
+
+    def test_discovery_responder_starts_cleanly_on_windows_nt(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = RelayStore(Path(tmp), token_override="secret123456")
+            real_socket_cls = socket.socket
+
+            class WindowsCompatSocket(real_socket_cls):
+                def ioctl(self, control: int, option: object):
+                    # Mirror CPython Windows socket.ioctl(), which raises ValueError for SIO_UDP_CONNRESET.
+                    raise ValueError(f"invalid ioctl command {control:#x}")
+
+            udp = DiscoveryResponder(0, store, name="Win-PC", http_port=9979, bind_host="127.0.0.1")
+            with mock.patch.object(os, "name", "nt"), mock.patch("relay_server.socket.socket", WindowsCompatSocket):
+                udp.start()
+            try:
+                self.assertGreater(udp.port, 0)
+                probe = real_socket_cls(socket.AF_INET, socket.SOCK_DGRAM)
+                try:
+                    probe.settimeout(2.0)
+                    probe.sendto(
+                        json.dumps(
+                            {
+                                "magic": "tv-lan-sync",
+                                "protocol": 1,
+                                "type": "discover",
+                                "fromNodeId": "peer1",
+                                "groupHash": group_hash("secret123456"),
+                            }
+                        ).encode("utf-8"),
+                        ("127.0.0.1", udp.port),
+                    )
+                    raw, _ = probe.recvfrom(2048)
+                    ann = json.loads(raw.decode("utf-8"))
+                    self.assertEqual((ann["type"], ann["name"], ann["httpPort"]), ("announce", "Win-PC", 9979))
+                finally:
+                    probe.close()
+            finally:
+                udp.stop()
 
 
 if __name__ == "__main__":
