@@ -1231,6 +1231,95 @@ class RelayTests(unittest.TestCase):
                     srv.server_close()
                     t.join(timeout=2.0)
 
+    def test_all_json_responses_include_connection_close_header(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = RelayStore(Path(tmp), token_override="secret123456")
+            srv = RelayHttpServer(("127.0.0.1", 0), store, name="Close-PC")
+            port = srv.server_address[1]
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            try:
+                push_body = json.dumps(
+                    {
+                        "protocol": 1,
+                        "fromNodeId": "peer-close",
+                        "entries": [
+                            {
+                                "kind": "history",
+                                "scope": "b" * 64,
+                                "key": "site@@@ep1",
+                                "revision": 1234,
+                                "device": "peer-close",
+                                "deleted": False,
+                                "value": {"vodName": "Show", "createTime": 1234, "position": 1000, "duration": 2000},
+                            }
+                        ],
+                    }
+                ).encode("utf-8")
+
+                cases = [
+                    ("GET", "/lan-sync/v1/info", None, {}, 200),
+                    ("GET", "/lan-sync/v1/history/changes?since=0&limit=50", None, {"X-Lan-Sync-Token": "secret123456"}, 200),
+                    (
+                        "POST",
+                        "/lan-sync/v1/history/changes",
+                        push_body,
+                        {"Content-Type": "application/json", "X-Lan-Sync-Token": "secret123456"},
+                        200,
+                    ),
+                    ("GET", "/lan-sync/v1/history/changes?since=0", None, {}, 401),
+                    ("GET", "/lan-sync/v1/unknown", None, {}, 404),
+                    ("POST", "/lan-sync/v1/info", b"{}", {"Content-Type": "application/json"}, 405),
+                ]
+                for method, path, body, headers, expected_status in cases:
+                    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=2.0)
+                    try:
+                        conn.request(method, path, body=body, headers=headers)
+                        resp = conn.getresponse()
+                        resp.read()
+                        self.assertEqual(resp.status, expected_status, f"{method} {path}")
+                        conn_headers = [v.lower() for k, v in resp.getheaders() if k.lower() == "connection"]
+                        self.assertEqual(conn_headers, ["close"], f"{method} {path} headers={resp.getheaders()}")
+                    finally:
+                        conn.close()
+
+                # Responses that pass Connection: close explicitly (e.g. 403) must not duplicate the header.
+                with mock.patch.object(srv, "allow_wan", False), mock.patch("relay_server.is_local_peer", return_value=False):
+                    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=2.0)
+                    try:
+                        conn.request("GET", "/lan-sync/v1/info")
+                        resp = conn.getresponse()
+                        resp.read()
+                        self.assertEqual(resp.status, 403)
+                        conn_headers = [v.lower() for k, v in resp.getheaders() if k.lower() == "connection"]
+                        self.assertEqual(conn_headers, ["close"], f"403 headers={resp.getheaders()}")
+                    finally:
+                        conn.close()
+
+                # Raw HTTP/1.1 Keep-Alive wire request must receive explicit Connection: close and EOF after body.
+                raw_sock = socket.create_connection(("127.0.0.1", port), timeout=2.0)
+                try:
+                    raw_sock.sendall(
+                        b"GET /lan-sync/v1/info HTTP/1.1\r\n"
+                        b"Host: 127.0.0.1\r\n"
+                        b"Connection: Keep-Alive\r\n\r\n"
+                    )
+                    chunks: list[bytes] = []
+                    while True:
+                        chunk = raw_sock.recv(4096)
+                        if not chunk:
+                            break
+                        chunks.append(chunk)
+                    raw_resp = b"".join(chunks)
+                    header_block = raw_resp.split(b"\r\n\r\n", 1)[0].decode("iso-8859-1")
+                    self.assertIn("connection: close", header_block.lower())
+                finally:
+                    raw_sock.close()
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                t.join(timeout=2.0)
+
 
 if __name__ == "__main__":
     unittest.main()

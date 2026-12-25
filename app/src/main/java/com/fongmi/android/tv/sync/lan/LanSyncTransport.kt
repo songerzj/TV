@@ -59,11 +59,7 @@ class LanSyncTransport @JvmOverloads constructor(
         checkNotCanceled()
         val base = validateBaseUrl(baseUrl)
         val endpoint = buildEndpoint(base, LanSyncProtocol.PATH_INFO)
-        val builder = Request.Builder()
-            .url(endpoint)
-            .header("Cache-Control", "no-cache")
-            .header("Accept", "application/json")
-            .get()
+        val builder = newRequestBuilder(endpoint).get()
         if (token.isNotBlank()) {
             attachToken(builder, token)
         }
@@ -92,11 +88,7 @@ class LanSyncTransport @JvmOverloads constructor(
             .addQueryParameter("since", since.toString())
             .addQueryParameter("limit", limit.toString())
             .build()
-        val builder = Request.Builder()
-            .url(endpoint)
-            .header("Cache-Control", "no-cache")
-            .header("Accept", "application/json")
-            .get()
+        val builder = newRequestBuilder(endpoint).get()
         attachToken(builder, token)
         val bodyText = executeAndReadBody(builder.build(), LanSyncProtocol.MAX_DOCUMENT_BYTES)
         return try {
@@ -120,10 +112,7 @@ class LanSyncTransport @JvmOverloads constructor(
         val base = validateBaseUrl(baseUrl)
         val endpoint = buildEndpoint(base, LanSyncProtocol.PATH_CHANGES)
         val payloadBytes = request.encode().toByteArray(Charsets.UTF_8)
-        val builder = Request.Builder()
-            .url(endpoint)
-            .header("Cache-Control", "no-cache")
-            .header("Accept", "application/json")
+        val builder = newRequestBuilder(endpoint)
             .post(payloadBytes.toRequestBody(JSON_MEDIA_TYPE))
         attachToken(builder, token)
         val bodyText = executeAndReadBody(builder.build(), MAX_METADATA_RESPONSE_BYTES)
@@ -137,6 +126,14 @@ class LanSyncTransport @JvmOverloads constructor(
             )
         }
     }
+
+    private fun newRequestBuilder(endpoint: HttpUrl): Request.Builder = Request.Builder()
+        .url(endpoint)
+        .header("Cache-Control", "no-cache")
+        .header("Accept", "application/json")
+        // HTTP/1.0 relays close after each response and may omit Connection: close; declaring
+        // Connection: close prevents OkHttp from pooling a closed socket with retryOnConnectionFailure(false).
+        .header("Connection", "close")
 
     private fun buildEndpoint(base: HttpUrl, apiPath: String): HttpUrl {
         val prefix = base.encodedPath.trimEnd('/')
