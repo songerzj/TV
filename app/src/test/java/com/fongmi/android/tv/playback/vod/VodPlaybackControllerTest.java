@@ -508,6 +508,37 @@ public class VodPlaybackControllerTest {
         assertTrue(fixture.replayPositions.isEmpty());
     }
 
+    @Test
+    public void shouldClearMediaCoordinatesBeforeRenderingWhenEpisodeChangesAndPreserveOnSameOrExplicitLaunch() {
+        Fixture fixture = new Fixture();
+        fixture.history.setMediaRef("tmdb:tv:12345");
+        fixture.history.setMediaSeason(1);
+        fixture.history.setMediaEpisode(3);
+
+        // Same episode selection preserves mediaSeason and mediaEpisode.
+        fixture.controller.selectEpisode(fixture.firstEpisode);
+        assertEquals("tmdb:tv:12345", fixture.history.getMediaRef());
+        assertEquals(Integer.valueOf(1), fixture.history.getMediaSeason());
+        assertEquals(Integer.valueOf(3), fixture.history.getMediaEpisode());
+        assertEquals(Integer.valueOf(1), fixture.seasonAtRenderEpisode);
+        assertEquals(Integer.valueOf(3), fixture.episodeAtRenderEpisode);
+
+        // Explicit launch matching episodeUrl (e.g. LibraryDetailActivity initial launch) preserves coordinates.
+        fixture.vodPlayId = "episode-1";
+        fixture.controller.selectEpisode(fixture.firstEpisode);
+        assertEquals("", fixture.vodPlayId);
+        assertEquals(Integer.valueOf(1), fixture.history.getMediaSeason());
+        assertEquals(Integer.valueOf(3), fixture.history.getMediaEpisode());
+
+        // Switching to a different episode clears mediaSeason and mediaEpisode BEFORE host.renderEpisodeSelection.
+        fixture.controller.selectEpisode(fixture.secondEpisode);
+        assertEquals("tmdb:tv:12345", fixture.history.getMediaRef());
+        assertNull(fixture.seasonAtRenderEpisode);
+        assertNull(fixture.episodeAtRenderEpisode);
+        assertNull(fixture.history.getMediaSeason());
+        assertNull(fixture.history.getMediaEpisode());
+    }
+
     private static Player.PositionInfo position(long positionMs) {
         return new Player.PositionInfo(null, 0, MEDIA_ITEM, null, 0, positionMs, positionMs, C.INDEX_UNSET, C.INDEX_UNSET);
     }
@@ -541,6 +572,9 @@ public class VodPlaybackControllerTest {
         boolean playerIdle;
         boolean repeatOne;
         boolean canSeek = true;
+        String vodPlayId = "";
+        Integer seasonAtRenderEpisode;
+        Integer episodeAtRenderEpisode;
         VodPlayRequest request;
 
         Fixture() {
@@ -558,6 +592,14 @@ public class VodPlaybackControllerTest {
             VodPlaybackHost host = (VodPlaybackHost) Proxy.newProxyInstance(
                     VodPlaybackHost.class.getClassLoader(), new Class[]{VodPlaybackHost.class}, (proxy, method, args) -> {
                         switch (method.getName()) {
+                            case "getVodPlayId": return vodPlayId;
+                            case "clearVodPlayId":
+                                vodPlayId = "";
+                                return null;
+                            case "renderEpisodeSelection":
+                                seasonAtRenderEpisode = history.getMediaSeason();
+                                episodeAtRenderEpisode = history.getMediaEpisode();
+                                return null;
                             case "isPlayerEmpty": return playerEmpty;
                             case "isIdle": return playerIdle;
                             case "resetPlaybackForError":

@@ -59,6 +59,7 @@ import com.fongmi.android.tv.service.DLNARendererService;
 import com.fongmi.android.tv.service.PlaybackService;
 import com.fongmi.android.tv.setting.BrowseExperienceSettings;
 import com.fongmi.android.tv.setting.ExperienceSettings;
+import com.fongmi.android.tv.sync.lan.LanSyncManager;
 import com.fongmi.android.tv.ui.adapter.BaseDiffCallback;
 import com.fongmi.android.tv.ui.base.BaseActivity;
 import com.fongmi.android.tv.ui.custom.CustomRowPresenter;
@@ -913,6 +914,7 @@ public class HomeActivity extends BaseActivity implements CustomTitleView.Listen
         mHistoryTasks.write(() -> {
             try {
                 History.delete(cid);
+                LanSyncManager.get().onHistoryDeleted();
             } catch (Exception error) {
                 App.post(() -> {
                     if (!isFinishing() && !isDestroyed()) Notify.show(R.string.tv_history_delete_error);
@@ -1086,6 +1088,7 @@ public class HomeActivity extends BaseActivity implements CustomTitleView.Listen
         cancelHistoryLoad();
         int position = mHistoryAdapter.indexOf(item);
         mHistoryAdapter.remove(item.delete());
+        LanSyncManager.get().onHistoryDeleted();
         getHistory();
         if (mHistoryAdapter.size() > 0) {
             requestHistoryFocus(clampHistoryPosition(position));
@@ -1166,12 +1169,15 @@ public class HomeActivity extends BaseActivity implements CustomTitleView.Listen
         mHistoryTasks.write(() -> {
             try {
                 AppDatabase database = AppDatabase.get();
+                boolean[] deleted = {false};
                 database.runInTransaction(() -> {
                     // History.key is globally unique. If it moved to another config, its shared tracks belong there.
                     if (database.getHistoryDao().find(cid, key) == null) return;
                     database.getHistoryDao().delete(cid, key);
                     database.getTrackDao().delete(key);
+                    deleted[0] = true;
                 });
+                if (deleted[0]) LanSyncManager.get().onHistoryDeleted();
             } catch (Exception error) {
                 App.post(() -> {
                     if (!isFinishing() && !isDestroyed()) Notify.show(R.string.tv_history_delete_error);

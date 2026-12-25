@@ -17,6 +17,7 @@ import com.fongmi.android.tv.utils.Notify;
 import com.fongmi.android.tv.utils.GlideWarmup;
 import com.fongmi.android.tv.utils.ToastFilter;
 import com.fongmi.android.tv.sync.WebDavSyncManager;
+import com.fongmi.android.tv.sync.lan.LanSyncManager;
 import com.fongmi.hook.Hook;
 import com.github.catvod.Init;
 import com.google.gson.Gson;
@@ -40,7 +41,10 @@ public class App extends Application implements Application.ActivityLifecycleCal
         }
     };
     private final Runnable backgroundSync = () -> {
-        if (startedActivities == 0) WebDavSyncManager.get().maybeAutoSyncOnBackground();
+        if (startedActivities == 0) {
+            WebDavSyncManager.get().maybeAutoSyncOnBackground();
+            LanSyncManager.get().onAppBackground();
+        }
     };
 
     public App() {
@@ -148,6 +152,7 @@ public class App extends Application implements Application.ActivityLifecycleCal
         if (startedActivities++ == 0) {
             handler.removeCallbacks(automaticSync);
             handler.post(automaticSync);
+            LanSyncManager.get().onAppForeground();
         }
     }
 

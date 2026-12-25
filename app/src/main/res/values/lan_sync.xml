@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="setting_lan_sync">LAN history sync</string>
+    <string name="lan_sync_title">LAN history sync</string>
+    <string name="lan_sync_enable">Enable LAN incremental history sync</string>
+    <string name="lan_sync_allow_p2p">Allow P2P fallback when relay is unavailable</string>
+    <string name="lan_sync_relay_url">Relay URL (optional, e.g. http://192.168.1.10:9979)</string>
+    <string name="lan_sync_scan">Scan LAN services</string>
+    <string name="lan_sync_scanning">Scanning LAN…</string>
+    <string name="lan_sync_scan_title">Discovered LAN services</string>
+    <string name="lan_sync_scan_empty">No relay or peer found on this LAN.</string>
+    <string name="lan_sync_role_relay">Relay</string>
+    <string name="lan_sync_role_peer">Peer</string>
+    <string name="lan_sync_node_match">Password matched</string>
+    <string name="lan_sync_node_mismatch">Password mismatch</string>
+    <string name="lan_sync_node_item">%1$s (%2$s) · %3$s</string>
+    <string name="lan_sync_node_item_auth">%1$s (%2$s) · %3$s · %4$s</string>
+    <string name="lan_sync_relay_selected">Relay selected: %1$s</string>
+    <string name="lan_sync_peer_selected">Peer available: %1$s (%2$s)</string>
+    <string name="lan_sync_token">Sync password (required)</string>
+    <string name="lan_sync_now">Sync now</string>
+    <string name="lan_sync_save">Save</string>
+    <string name="lan_sync_running">Syncing…</string>
+    <string name="lan_sync_status_off">Off</string>
+    <string name="lan_sync_status_on">On</string>
+    <string name="lan_sync_status_relay_time">Relay · %1$s</string>
+    <string name="lan_sync_status_p2p_time">P2P · %1$s</string>
+    <string name="lan_sync_status_auth_mismatch">Auth mismatch</string>
+    <string name="lan_sync_mode_relay">Relay</string>
+    <string name="lan_sync_mode_p2p">P2P</string>
+    <string name="lan_sync_finished">%1$s · Updated %2$d, deleted %3$d, deferred %4$d, pushed %5$d</string>
+    <string name="lan_sync_enable_first">Enable LAN sync first.</string>
+    <string name="lan_sync_token_required">Sync password is required.</string>
+    <string name="lan_sync_invalid_token">Sync password must contain printable ASCII characters only.</string>
+    <string name="lan_sync_invalid_url">Enter a valid LAN HTTP relay URL (e.g. http://192.168.1.10:9979).</string>
+    <string name="lan_sync_auth_error">Sync password does not match the target.</string>
+    <string name="lan_sync_no_target">No reachable relay or peer found on this LAN.</string>
+    <string name="lan_sync_busy">A sync is already running.</string>
+    <string name="lan_sync_error">Sync failed. Check LAN connection and settings.</string>
+</resources>

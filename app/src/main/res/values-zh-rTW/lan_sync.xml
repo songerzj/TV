@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="setting_lan_sync">區域網路歷史同步</string>
+    <string name="lan_sync_title">區域網路歷史同步</string>
+    <string name="lan_sync_enable">啟用區域網路增量歷史同步</string>
+    <string name="lan_sync_allow_p2p">中繼不可用時允許 P2P 直連回退</string>
+    <string name="lan_sync_relay_url">中繼服務位址（選填，如 http://192.168.1.10:9979）</string>
+    <string name="lan_sync_scan">掃描區域網路服務</string>
+    <string name="lan_sync_scanning">正在掃描區域網路…</string>
+    <string name="lan_sync_scan_title">發現的區域網路服務</string>
+    <string name="lan_sync_scan_empty">目前區域網路未發現中繼或直連裝置。</string>
+    <string name="lan_sync_role_relay">中繼</string>
+    <string name="lan_sync_role_peer">直連裝置</string>
+    <string name="lan_sync_node_match">密碼相符</string>
+    <string name="lan_sync_node_mismatch">密碼不相符</string>
+    <string name="lan_sync_node_item">%1$s（%2$s）· %3$s</string>
+    <string name="lan_sync_node_item_auth">%1$s（%2$s）· %3$s · %4$s</string>
+    <string name="lan_sync_relay_selected">已填入中繼位址：%1$s</string>
+    <string name="lan_sync_peer_selected">偵測到直連裝置：%1$s（%2$s）</string>
+    <string name="lan_sync_token">同步密碼（必填）</string>
+    <string name="lan_sync_now">立即同步</string>
+    <string name="lan_sync_save">儲存</string>
+    <string name="lan_sync_running">正在同步…</string>
+    <string name="lan_sync_status_off">已關閉</string>
+    <string name="lan_sync_status_on">已開啟</string>
+    <string name="lan_sync_status_relay_time">中繼 · %1$s</string>
+    <string name="lan_sync_status_p2p_time">P2P · %1$s</string>
+    <string name="lan_sync_status_auth_mismatch">密碼不相符</string>
+    <string name="lan_sync_mode_relay">中繼</string>
+    <string name="lan_sync_mode_p2p">P2P</string>
+    <string name="lan_sync_finished">%1$s · 更新 %2$d，刪除 %3$d，略過 %4$d，推送 %5$d</string>
+    <string name="lan_sync_enable_first">請先啟用區域網路增量歷史同步。</string>
+    <string name="lan_sync_token_required">請填寫同步密碼。</string>
+    <string name="lan_sync_invalid_token">同步密碼僅支援可列印 ASCII 字元。</string>
+    <string name="lan_sync_invalid_url">請輸入有效的區域網路 HTTP 中繼位址（如 http://192.168.1.10:9979）。</string>
+    <string name="lan_sync_auth_error">同步密碼與目標服務不一致，請檢查密碼。</string>
+    <string name="lan_sync_no_target">找不到可連線的區域網路中繼或直連裝置。</string>
+    <string name="lan_sync_busy">已有同步工作正在執行。</string>
+    <string name="lan_sync_error">同步失敗，請檢查區域網路連線與設定。</string>
+</resources>

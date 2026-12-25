@@ -212,7 +212,14 @@ public class VodPlaybackController {
         state.setEpisodeTarget(EpisodeTarget.of(item, state.getMediaSeason()));
         Flag selected = state.getFlag();
         for (Flag flag : state.getFlags()) flag.toggle(flag == selected, item);
-        historyPolicy.updateEpisode(state.getHistory(), state.getFlag(), item, explicit);
+        History history = state.getHistory();
+        boolean episodeChanged = history != null
+                && !(explicit ? item.getUrl().equals(history.getEpisodeUrl()) : item.matchesName(history.getEpisode()));
+        if (episodeChanged) {
+            history.setMediaEpisode(null);
+            history.setMediaSeason(null);
+        }
+        historyPolicy.updateEpisode(history, state.getFlag(), item, explicit);
         host.renderEpisodeSelection(item);
         if (host.isFullscreenForPlayback()) host.showEpisodeReady(item);
         refresh(false);

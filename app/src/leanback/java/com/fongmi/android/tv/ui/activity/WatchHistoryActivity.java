@@ -19,6 +19,7 @@ import com.fongmi.android.tv.databinding.ActivityWatchHistoryBinding;
 import com.fongmi.android.tv.db.AppDatabase;
 import com.fongmi.android.tv.event.RefreshEvent;
 import com.fongmi.android.tv.setting.BrowseExperienceSettings;
+import com.fongmi.android.tv.sync.lan.LanSyncManager;
 import com.fongmi.android.tv.ui.base.BaseActivity;
 import com.fongmi.android.tv.ui.adapter.BaseDiffCallback;
 import com.fongmi.android.tv.ui.dialog.HistoryActionsDialog;
@@ -26,6 +27,9 @@ import com.fongmi.android.tv.ui.presenter.HistoryPresenter;
 import com.fongmi.android.tv.utils.HistoryTaskQueue;
 import com.fongmi.android.tv.utils.Notify;
 import com.fongmi.android.tv.utils.ResUtil;
+
+import org.greenrobot.eventbus.Subscribe;
+import org.greenrobot.eventbus.ThreadMode;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -73,6 +77,12 @@ public class WatchHistoryActivity extends BaseActivity implements HistoryPresent
         if (BrowseExperienceSettings.isHistoryActionsEnabled()) presenter.setDelete(false);
         updateHint();
         load();
+        LanSyncManager.get().onHistoryScreenResumed();
+    }
+
+    @Subscribe(threadMode = ThreadMode.MAIN)
+    public void onRefreshEvent(RefreshEvent event) {
+        if (resumed && event.getType() == RefreshEvent.Type.HISTORY) load();
     }
 
     private void load() {
@@ -168,12 +178,15 @@ public class WatchHistoryActivity extends BaseActivity implements HistoryPresent
         tasks.write(() -> {
             try {
                 AppDatabase database = AppDatabase.get();
+                boolean[] deleted = {false};
                 database.runInTransaction(() -> {
                     // History.key is globally unique; never remove tracks after the record moved to another config.
                     if (database.getHistoryDao().find(cid, key) == null) return;
                     database.getHistoryDao().delete(cid, key);
                     database.getTrackDao().delete(key);
+                    deleted[0] = true;
                 });
+                if (deleted[0]) LanSyncManager.get().onHistoryDeleted();
                 // Notify other screens even if this activity closed while the write was queued.
                 App.post(RefreshEvent::history);
             } catch (Exception error) {

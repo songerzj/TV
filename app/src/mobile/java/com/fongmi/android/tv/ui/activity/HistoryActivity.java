@@ -17,6 +17,7 @@ import com.fongmi.android.tv.R;
 import com.fongmi.android.tv.bean.History;
 import com.fongmi.android.tv.databinding.ActivityHistoryBinding;
 import com.fongmi.android.tv.event.RefreshEvent;
+import com.fongmi.android.tv.sync.lan.LanSyncManager;
 import com.fongmi.android.tv.ui.adapter.HistoryAdapter;
 import com.fongmi.android.tv.ui.base.BaseActivity;
 import com.fongmi.android.tv.ui.dialog.SyncDialog;
@@ -50,6 +51,12 @@ public class HistoryActivity extends BaseActivity implements HistoryAdapter.OnCl
         setSupportActionBar(mBinding.toolbar);
         setRecyclerView();
         getHistory();
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        LanSyncManager.get().onHistoryScreenResumed();
     }
 
     private void setRecyclerView() {
@@ -93,6 +100,7 @@ public class HistoryActivity extends BaseActivity implements HistoryAdapter.OnCl
         mAdapter.remove(item.delete(), () -> {
             if (mAdapter.getItemCount() == 0) mAdapter.setDelete(false);
         });
+        LanSyncManager.get().onHistoryDeleted();
     }
 
     @Override

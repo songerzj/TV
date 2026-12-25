@@ -627,6 +627,7 @@ class JetStreamSettingView @JvmOverloads constructor(
                     RowSpec(KEY_SYNCPLAY_ENABLED, context.getString(R.string.setting_syncplay), toggle = true),
                     RowSpec(KEY_SYNCPLAY, context.getString(R.string.syncplay_connection_settings)),
                     RowSpec(KEY_WEBDAV, context.getString(R.string.setting_webdav)),
+                    RowSpec(KEY_LAN_SYNC, context.getString(R.string.setting_lan_sync)),
                     RowSpec(KEY_CACHE, context.getString(R.string.maintenance_cache), actions = listOf(ActionSpec(KEY_CACHE, context.getString(R.string.maintenance_cache), R.drawable.msr_storage))),
                     RowSpec(KEY_MAINTENANCE, context.getString(R.string.maintenance_title)),
                     RowSpec(KEY_MPV_LOG, "MPV播放日志", actions = listOf(ActionSpec(KEY_MPV_LOG_EXPORT, "导出日志", R.drawable.msr_storage))),
@@ -738,6 +739,7 @@ class JetStreamSettingView @JvmOverloads constructor(
         const val KEY_SYNCPLAY = "syncplay"
         const val KEY_SYNCPLAY_ENABLED = "syncplay_enabled"
         const val KEY_WEBDAV = "webdav"
+        const val KEY_LAN_SYNC = "lan_sync"
         const val KEY_CACHE = "cache"
         const val KEY_MAINTENANCE = "maintenance"
         const val KEY_MPV_LOG = "mpv_log"

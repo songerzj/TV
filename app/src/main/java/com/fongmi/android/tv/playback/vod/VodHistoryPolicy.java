@@ -13,6 +13,7 @@ import com.fongmi.android.tv.db.AppDatabase;
 import com.fongmi.android.tv.event.RefreshEvent;
 import com.fongmi.android.tv.player.skip.LegacySkipMigration;
 import com.fongmi.android.tv.setting.Setting;
+import com.fongmi.android.tv.sync.lan.LanSyncManager;
 import com.fongmi.android.tv.utils.Task;
 
 import java.util.concurrent.TimeUnit;
@@ -71,12 +72,16 @@ public class VodHistoryPolicy {
     public void save(History history, boolean exit) {
         if (history != null && history.canSave() && !Setting.isIncognito()) Task.execute(() -> {
             history.merge().save();
+            LanSyncManager.get().onPlaybackSaved(exit);
             if (exit) RefreshEvent.history();
         });
     }
 
     public void sync(History history) {
-        if (history != null && !Setting.isIncognito()) Task.execute(history::save);
+        if (history != null && !Setting.isIncognito()) Task.execute(() -> {
+            history.save();
+            LanSyncManager.get().onPlaybackProgressTick();
+        });
     }
 
     public void updateEpisode(History history, Flag flag, Episode episode) {

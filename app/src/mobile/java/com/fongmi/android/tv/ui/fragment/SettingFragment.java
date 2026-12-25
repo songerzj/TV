@@ -40,6 +40,7 @@ import com.fongmi.android.tv.ui.dialog.AppLanguageDialog;
 import com.fongmi.android.tv.ui.dialog.CloudflarePreferredDialog;
 import com.fongmi.android.tv.ui.dialog.ConfigDialog;
 import com.fongmi.android.tv.ui.dialog.HistoryDialog;
+import com.fongmi.android.tv.ui.dialog.LanSyncDialog;
 import com.fongmi.android.tv.ui.dialog.LiveDialog;
 import com.fongmi.android.tv.ui.dialog.RestoreDialog;
 import com.fongmi.android.tv.ui.dialog.SiteDialog;
@@ -127,6 +128,12 @@ public class SettingFragment extends BaseFragment implements ConfigListener, Sit
         mBinding.incognitoText.setText(Setting.getSwitch(Setting.isIncognito()));
         setSourceSelectionText();
         mBinding.sizeText.setText((size = ResUtil.getStringArray(R.array.select_size))[PlayerSetting.getSize()]);
+        refreshLanSyncText();
+    }
+
+    private void refreshLanSyncText() {
+        if (!isAdded() || getView() == null || mBinding == null) return;
+        mBinding.lanSyncText.setText(LanSyncDialog.statusSummary(requireContext()));
     }
 
     private void setCacheText() {
@@ -151,6 +158,7 @@ public class SettingFragment extends BaseFragment implements ConfigListener, Sit
         mBinding.cache.setOnClickListener(this::onCache);
         mBinding.maintenance.setOnClickListener(view -> com.fongmi.android.tv.ui.dialog.MaintenanceDialog.show(requireActivity()));
         mBinding.backup.setOnClickListener(this::onBackup);
+        mBinding.lanSync.setOnClickListener(view -> LanSyncDialog.show(requireActivity(), this::refreshLanSyncText));
         mBinding.player.setOnClickListener(this::onPlayer);
         mBinding.danmaku.setOnClickListener(this::onDanmaku);
         mBinding.restore.setOnClickListener(this::onRestore);
@@ -521,9 +529,16 @@ public class SettingFragment extends BaseFragment implements ConfigListener, Sit
     }
 
     @Override
+    public void onResume() {
+        super.onResume();
+        refreshLanSyncText();
+    }
+
+    @Override
     public void onHiddenChanged(boolean hidden) {
         if (hidden) return;
         setCacheText();
+        refreshLanSyncText();
     }
 
     @Override
