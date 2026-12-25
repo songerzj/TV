@@ -21,6 +21,7 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.BufferedInputStream
 import java.io.ByteArrayInputStream
 import java.io.IOException
 import java.io.InputStream
@@ -30,9 +31,11 @@ import java.net.DatagramSocket
 import java.net.InetAddress
 import java.net.Proxy as NetProxy
 import java.net.ProxySelector
+import java.net.ServerSocket
 import java.net.SocketAddress
 import java.net.SocketTimeoutException
 import java.net.URI
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
@@ -1088,6 +1091,132 @@ class LanSyncTransportAndProcessTest {
             } finally {
                 ipv6Server.shutdown()
             }
+        }
+    }
+
+    @Test
+    fun transportSurvivesSequentialRequestsAgainstHttp10ServerClosingWithoutConnectionHeader() {
+        val infoJson = LanSyncProtocol.NodeInfo(
+            protocol = LanSyncProtocol.PROTOCOL,
+            nodeId = "relay-http10",
+            role = LanSyncCoordinator.ROLE_RELAY,
+            name = "Home-PC",
+            deviceType = "relay",
+            epoch = "ep-http10",
+            latestSeq = 1L,
+            authRequired = true,
+            groupHash = testGroupHash
+        ).encode()
+        val pageJson = LanSyncProtocol.ChangesPage(
+            protocol = LanSyncProtocol.PROTOCOL,
+            nodeId = "relay-http10",
+            epoch = "ep-http10",
+            latestSeq = 1L,
+            nextSeq = 1L,
+            hasMore = false,
+            changes = emptyList()
+        ).encode()
+        val pushJson = LanSyncProtocol.PushResponse(
+            protocol = LanSyncProtocol.PROTOCOL,
+            nodeId = "relay-http10",
+            epoch = "ep-http10",
+            accepted = 1,
+            ignored = 0,
+            latestSeq = 2L
+        ).encode()
+        val responses = listOf(infoJson, pageJson, pushJson)
+        val observedConnections = CopyOnWriteArrayList<String>()
+        val acceptedCount = AtomicInteger(0)
+
+        ServerSocket(0, 16, InetAddress.getByName("127.0.0.1")).use { serverSocket ->
+            serverSocket.soTimeout = 3000
+            val serverThread = Thread {
+                for (body in responses) {
+                    val socket = try {
+                        serverSocket.accept()
+                    } catch (_: IOException) {
+                        break
+                    }
+                    acceptedCount.incrementAndGet()
+                    socket.use { client ->
+                        client.soTimeout = 2000
+                        val input = BufferedInputStream(client.getInputStream())
+                        val headerBytes = ArrayList<Byte>()
+                        var prev3 = -1
+                        var prev2 = -1
+                        var prev1 = -1
+                        while (true) {
+                            val b = input.read()
+                            if (b == -1) break
+                            headerBytes.add(b.toByte())
+                            if (prev3 == '\r'.code && prev2 == '\n'.code && prev1 == '\r'.code && b == '\n'.code) {
+                                break
+                            }
+                            prev3 = prev2
+                            prev2 = prev1
+                            prev1 = b
+                        }
+                        val headerText = String(headerBytes.toByteArray(), Charsets.ISO_8859_1)
+                        var contentLength = 0
+                        var connHeader = ""
+                        for (line in headerText.split("\r\n").drop(1)) {
+                            val idx = line.indexOf(':')
+                            if (idx <= 0) continue
+                            val name = line.substring(0, idx).trim().lowercase()
+                            val value = line.substring(idx + 1).trim()
+                            if (name == "content-length") {
+                                contentLength = value.toIntOrNull() ?: 0
+                            } else if (name == "connection") {
+                                connHeader = value.lowercase()
+                            }
+                        }
+                        observedConnections.add(connHeader)
+                        var remaining = contentLength
+                        val sink = ByteArray(1024)
+                        while (remaining > 0) {
+                            val read = input.read(sink, 0, minOf(sink.size, remaining))
+                            if (read == -1) break
+                            remaining -= read
+                        }
+                        // Simulate Python BaseHTTPRequestHandler default HTTP/1.0 response:
+                        // Content-Length present, NO Connection header, and immediate TCP close.
+                        val bodyBytes = body.toByteArray(Charsets.UTF_8)
+                        val wireResponse = buildString {
+                            append("HTTP/1.0 200 OK\r\n")
+                            append("Content-Type: application/json; charset=utf-8\r\n")
+                            append("Content-Length: ").append(bodyBytes.size).append("\r\n")
+                            append("\r\n")
+                        }.toByteArray(Charsets.ISO_8859_1)
+                        client.getOutputStream().write(wireResponse)
+                        client.getOutputStream().write(bodyBytes)
+                        client.getOutputStream().flush()
+                    }
+                }
+            }
+            serverThread.start()
+            try {
+                val baseUrl = "http://127.0.0.1:${serverSocket.localPort}"
+                val transport = LanSyncTransport()
+
+                val info = transport.info(baseUrl, testToken)
+                assertEquals("relay-http10", info.nodeId)
+
+                val page = transport.pull(baseUrl, 0L, 200, testToken)
+                assertEquals(1L, page.latestSeq)
+
+                val pushed = transport.push(
+                    baseUrl,
+                    LanSyncProtocol.PushRequest(LanSyncProtocol.PROTOCOL, "node-a", listOf(sampleEntry())),
+                    testToken
+                )
+                assertEquals(1, pushed.accepted)
+                assertEquals(2L, pushed.latestSeq)
+            } finally {
+                serverSocket.close()
+                serverThread.join(3000L)
+            }
+            assertEquals(3, acceptedCount.get())
+            assertEquals(listOf("close", "close", "close"), observedConnections)
         }
     }
 }

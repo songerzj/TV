@@ -204,12 +204,18 @@ class RelayRequestHandler(BaseHTTPRequestHandler):
     ) -> None:
         if getattr(self, "request_version", "") == "HTTP/0.9":
             self.request_version = self.protocol_version
+        self.close_connection = True
         body = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Content-Length", str(len(body)))
+        has_connection_header = bool(
+            extra_headers and any(key.lower() == "connection" for key in extra_headers)
+        )
+        if not has_connection_header:
+            self.send_header("Connection", "close")
         if extra_headers:
             for key, value in extra_headers.items():
                 self.send_header(key, value)
