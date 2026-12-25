@@ -23,7 +23,7 @@
 | 播放规格胶囊 | [展示内容、动效与元数据规则](playback-specs-capsule.md) |
 | TV 界面 | [UI 改版与验收](ui-redesign/README.md) |
 | 一起看 | [Syncplay 服务端、房间、TLS 与同步行为](syncplay.md) |
-| 多设备同步 | [WebDAV 收藏、观看进度与冲突处理](webdav-sync.md) |
+| 多设备同步 | [WebDAV 收藏、观看进度与冲突处理](webdav-sync.md) · [局域网增量历史同步](lan-history-sync.md) |
 | 本地开发与协作 | [环境配置与常用命令](../LOCAL_BUILD_ENV.md) · [GitHub Actions 远程验证](../LOCAL_BUILD_ENV.md#github-actions-远程验证) · [提交前检查](../LOCAL_BUILD_ENV.md#分支协作与提交前检查) · [PR 模板](../.github/pull_request_template.md) |
 | 宣传素材 | [在线观看](https://ciallo0d000721.cc.cd/) · [X20 视频、封面与来源](media/README.md) · [旧版归档](archive/promotional-videos/README.md) · [X20 录制与发布验证](testing/reports/2026-11-29-promo-x20/README.md) |
 
