@@ -1,10 +1,15 @@
 from __future__ import annotations
 
+from collections import deque
 from collections.abc import Callable
 import errno
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import ipaddress
 import json
+import math
+from pathlib import Path
 import socket
+import ssl
 import threading
 import time
 from typing import Any
@@ -22,12 +27,108 @@ from relay_store import (
 DISCOVERY_MAGIC = "tv-lan-sync"
 DEFAULT_HTTP_PORT = 9979
 DEFAULT_DISCOVERY_PORT = 9980
+DEFAULT_AUTH_RATE_LIMIT = 12
+DEFAULT_AUTH_RATE_WINDOW_SECONDS = 60.0
+DEFAULT_AUTH_RATE_MAX_KEYS = 4096
 HEADER_TOKEN = "X-Lan-Sync-Token"
 
 _PATH_INFO = "/lan-sync/v1/info"
 _PATH_CHANGES = "/lan-sync/v1/history/changes"
 _TRANSIENT_UDP_ERRNOS = frozenset({errno.ECONNRESET, errno.EMSGSIZE, 10040, 10054})
 _CLOSED_SOCKET_ERRNOS = frozenset({errno.EBADF, 10038})
+
+
+def _normalize_peer_ip(ip_str: str) -> str:
+    if not isinstance(ip_str, str) or not ip_str:
+        return ""
+    try:
+        addr = ipaddress.ip_address(ip_str)
+    except ValueError:
+        return ip_str
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        return str(addr.ipv4_mapped)
+    return str(addr)
+
+
+def _rate_limit_key(ip_str: str) -> str:
+    normalized = _normalize_peer_ip(ip_str)
+    if not normalized:
+        return "unknown"
+    try:
+        addr = ipaddress.ip_address(normalized)
+    except ValueError:
+        return normalized
+    if isinstance(addr, ipaddress.IPv6Address) and not is_local_peer(normalized):
+        return str(ipaddress.IPv6Network((addr, 64), strict=False))
+    return normalized
+
+
+class AuthRateLimiter:
+    """Bounded sliding-window brute-force limiter keyed by IPv4 /32 or public IPv6 /64."""
+
+    def __init__(
+        self,
+        max_failures: int = DEFAULT_AUTH_RATE_LIMIT,
+        window_seconds: float = DEFAULT_AUTH_RATE_WINDOW_SECONDS,
+        max_keys: int = DEFAULT_AUTH_RATE_MAX_KEYS,
+    ) -> None:
+        self._max_failures = max(1, int(max_failures))
+        self._window_seconds = max(1.0, float(window_seconds))
+        self._max_keys = max(16, int(max_keys))
+        self._lock = threading.Lock()
+        self._failures: dict[str, deque[float]] = {}
+
+    def _prune_bucket(self, bucket: deque[float], cutoff: float) -> None:
+        while bucket and bucket[0] <= cutoff:
+            bucket.popleft()
+
+    def _evict_if_full(self, cutoff: float) -> None:
+        if len(self._failures) < self._max_keys:
+            return
+        expired = [k for k, q in self._failures.items() if not q or q[-1] <= cutoff]
+        for k in expired:
+            del self._failures[k]
+        while len(self._failures) >= self._max_keys:
+            oldest_key = min(self._failures.items(), key=lambda item: item[1][-1] if item[1] else -1.0)[0]
+            del self._failures[oldest_key]
+
+    def retry_after(self, ip_str: str, *, now: float | None = None) -> int:
+        ts = time.monotonic() if now is None else now
+        cutoff = ts - self._window_seconds
+        key = _rate_limit_key(ip_str)
+        with self._lock:
+            bucket = self._failures.get(key)
+            if bucket is None:
+                return 0
+            self._prune_bucket(bucket, cutoff)
+            if not bucket:
+                del self._failures[key]
+                return 0
+            if len(bucket) < self._max_failures:
+                return 0
+            remaining = bucket[0] + self._window_seconds - ts
+            return max(1, int(math.ceil(remaining)))
+
+    def record_failure(self, ip_str: str, *, now: float | None = None) -> None:
+        ts = time.monotonic() if now is None else now
+        cutoff = ts - self._window_seconds
+        key = _rate_limit_key(ip_str)
+        with self._lock:
+            bucket = self._failures.get(key)
+            if bucket is None:
+                self._evict_if_full(cutoff)
+                bucket = deque()
+                self._failures[key] = bucket
+            else:
+                self._prune_bucket(bucket, cutoff)
+            bucket.append(ts)
+            while len(bucket) > self._max_failures:
+                bucket.popleft()
+
+    def record_success(self, ip_str: str) -> None:
+        key = _rate_limit_key(ip_str)
+        with self._lock:
+            self._failures.pop(key, None)
 
 
 def _parse_strict_int(raw: str, *, allow_sign: bool = True) -> int:
@@ -51,6 +152,14 @@ class RelayRequestHandler(BaseHTTPRequestHandler):
     server: RelayHttpServer
     timeout = 15.0
 
+    def _client_ip(self) -> str:
+        if getattr(self, "client_address", None):
+            return str(self.client_address[0])
+        return ""
+
+    def _is_local(self) -> bool:
+        return is_local_peer(self._client_ip())
+
     def _safe_log_path(self) -> str:
         raw_path = getattr(self, "path", "")
         if not isinstance(raw_path, str) or not raw_path:
@@ -64,13 +173,13 @@ class RelayRequestHandler(BaseHTTPRequestHandler):
         log_fn = getattr(self.server, "log_fn", None)
         if log_fn is not None:
             cmd = getattr(self, "command", "-") or "-"
-            peer = self.client_address[0] if getattr(self, "client_address", None) else "-"
+            peer = _normalize_peer_ip(self._client_ip()) or "-"
             log_fn(f"{cmd} {self._safe_log_path()} {code} peer={peer}")
 
     def log_error(self, format: str, *args: Any) -> None:
         log_fn = getattr(self.server, "log_fn", None)
         if log_fn is not None:
-            peer = self.client_address[0] if getattr(self, "client_address", None) else "-"
+            peer = _normalize_peer_ip(self._client_ip()) or "-"
             try:
                 detail = format % args if args else format
             except (TypeError, ValueError):
@@ -80,7 +189,7 @@ class RelayRequestHandler(BaseHTTPRequestHandler):
     def log_message(self, format: str, *args: Any) -> None:
         log_fn = getattr(self.server, "log_fn", None)
         if log_fn is not None:
-            peer = self.client_address[0] if getattr(self, "client_address", None) else "-"
+            peer = _normalize_peer_ip(self._client_ip()) or "-"
             try:
                 detail = format % args if args else format
             except (TypeError, ValueError):
@@ -110,8 +219,7 @@ class RelayRequestHandler(BaseHTTPRequestHandler):
         self.wfile.flush()
 
     def send_error(self, code: int, message: str | None = None, explain: str | None = None) -> None:
-        client_ip = self.client_address[0] if getattr(self, "client_address", None) else ""
-        if not is_local_peer(client_ip):
+        if not self._is_local() and not self.server.allow_wan:
             self.close_connection = True
             self._send_json(403, {"error": "FORBIDDEN_NON_LAN"}, {"Connection": "close"})
             return
@@ -122,18 +230,20 @@ class RelayRequestHandler(BaseHTTPRequestHandler):
             404: "NOT_FOUND",
             405: "METHOD_NOT_ALLOWED",
             414: "URI_TOO_LONG",
+            429: "TOO_MANY_REQUESTS",
             431: "REQUEST_HEADER_FIELDS_TOO_LARGE",
             501: "NOT_IMPLEMENTED",
             505: "HTTP_VERSION_NOT_SUPPORTED",
         }
         error_code = error_map.get(status_code, f"HTTP_{status_code}")
-        if status_code in (400, 414, 431, 505):
+        if status_code in (400, 414, 429, 431, 505):
             self.close_connection = True
             self._send_json(status_code, {"error": error_code}, {"Connection": "close"})
         else:
             self._send_json(status_code, {"error": error_code})
 
     def handle_one_request(self) -> None:
+        self._request_authed = False
         try:
             self.raw_requestline = self.rfile.readline(65537)
             if len(self.raw_requestline) > 65536:
@@ -147,10 +257,15 @@ class RelayRequestHandler(BaseHTTPRequestHandler):
                 return
             if not self.parse_request():
                 return
-            if not self._require_local_peer():
+            if not self._require_peer_allowed():
                 self.close_connection = True
                 self.wfile.flush()
                 return
+            if not self._is_local():
+                # WAN peers must authenticate before any path, method, or /info metadata is exposed.
+                if not self._require_auth():
+                    self.wfile.flush()
+                    return
             mname = "do_" + self.command
             if not hasattr(self, mname):
                 self.send_error(501)
@@ -164,18 +279,32 @@ class RelayRequestHandler(BaseHTTPRequestHandler):
             self.close_connection = True
             return
 
-    def _require_local_peer(self) -> bool:
-        client_ip = self.client_address[0] if self.client_address else ""
-        if not is_local_peer(client_ip):
-            self._send_json(403, {"error": "FORBIDDEN_NON_LAN"})
-            return False
-        return True
+    def _require_peer_allowed(self) -> bool:
+        if self._is_local() or self.server.allow_wan:
+            return True
+        self._send_json(403, {"error": "FORBIDDEN_NON_LAN"}, {"Connection": "close"})
+        return False
 
     def _require_auth(self) -> bool:
+        if getattr(self, "_request_authed", False):
+            return True
+        client_ip = self._client_ip()
+        retry_after = self.server.rate_limiter.retry_after(client_ip)
+        if retry_after > 0:
+            self.close_connection = True
+            self._send_json(
+                429,
+                {"error": "TOO_MANY_REQUESTS", "retryAfter": retry_after},
+                {"Retry-After": str(retry_after), "Connection": "close"},
+            )
+            return False
         token = self.headers.get(HEADER_TOKEN)
         if not self.server.store.verify_token(token):
+            self.server.rate_limiter.record_failure(client_ip)
             self._send_json(401, {"error": "UNAUTHORIZED"})
             return False
+        self.server.rate_limiter.record_success(client_ip)
+        self._request_authed = True
         return True
 
     def _parse_request_url(self) -> urllib.parse.SplitResult | None:
@@ -207,7 +336,9 @@ class RelayRequestHandler(BaseHTTPRequestHandler):
             pass
 
     def _handle_unsupported_method(self) -> None:
-        if not self._require_local_peer():
+        if not self._require_peer_allowed():
+            return
+        if not self._is_local() and not self._require_auth():
             return
         parsed = self._parse_request_url()
         if parsed is None:
@@ -220,7 +351,9 @@ class RelayRequestHandler(BaseHTTPRequestHandler):
             self._send_json(404, {"error": "NOT_FOUND"})
 
     def do_GET(self) -> None:
-        if not self._require_local_peer():
+        if not self._require_peer_allowed():
+            return
+        if not self._is_local() and not self._require_auth():
             return
         parsed = self._parse_request_url()
         if parsed is None:
@@ -251,7 +384,9 @@ class RelayRequestHandler(BaseHTTPRequestHandler):
             self._send_json(400, {"error": str(exc) or "BAD_REQUEST"})
 
     def do_POST(self) -> None:
-        if not self._require_local_peer():
+        if not self._require_peer_allowed():
+            return
+        if not self._is_local() and not self._require_auth():
             return
         parsed = self._parse_request_url()
         if parsed is None:
@@ -327,6 +462,16 @@ class RelayRequestHandler(BaseHTTPRequestHandler):
     do_OPTIONS = _handle_unsupported_method
 
 
+def _is_unspecified_ipv6(host: str) -> bool:
+    if host == "" or host == "::":
+        return True
+    try:
+        addr = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    return isinstance(addr, ipaddress.IPv6Address) and addr.is_unspecified
+
+
 class RelayHttpServer(ThreadingHTTPServer):
     allow_reuse_address = True
     daemon_threads = True
@@ -337,13 +482,63 @@ class RelayHttpServer(ThreadingHTTPServer):
         store: RelayStore,
         name: str | None = None,
         log_fn: Callable[[str], None] | None = None,
+        *,
+        allow_wan: bool = True,
+        tls_cert: str | Path | None = None,
+        tls_key: str | Path | None = None,
+        auth_rate_limit: int = DEFAULT_AUTH_RATE_LIMIT,
+        auth_rate_window: float = DEFAULT_AUTH_RATE_WINDOW_SECONDS,
     ) -> None:
         self.store = store
         self.relay_name = name or socket.gethostname() or "TV-Relay"
         self.log_fn = log_fn
-        if ":" in str(server_address[0]):
+        self.allow_wan = bool(allow_wan)
+        self.dual_stack = False
+        self.rate_limiter = AuthRateLimiter(
+            max_failures=auth_rate_limit,
+            window_seconds=auth_rate_window,
+        )
+        self.tls_context: ssl.SSLContext | None = None
+        if bool(tls_cert) != bool(tls_key):
+            raise ValueError("TLS_CERT_AND_KEY_REQUIRED")
+        if tls_cert and tls_key:
+            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+            ctx.load_cert_chain(certfile=str(tls_cert), keyfile=str(tls_key))
+            self.tls_context = ctx
+
+        host_str = str(server_address[0])
+        if ":" in host_str:
             self.address_family = socket.AF_INET6
         super().__init__(server_address, RelayRequestHandler)
+
+    @property
+    def tls_enabled(self) -> bool:
+        return self.tls_context is not None
+
+    def server_bind(self) -> None:
+        host_str = str(self.server_address[0])
+        if self.address_family == socket.AF_INET6 and _is_unspecified_ipv6(host_str):
+            if hasattr(socket, "IPPROTO_IPV6") and hasattr(socket, "IPV6_V6ONLY"):
+                try:
+                    self.socket.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+                    self.dual_stack = True
+                except OSError:
+                    self.dual_stack = False
+        super().server_bind()
+
+    def process_request_thread(self, request: Any, client_address: Any) -> None:
+        if self.tls_context is not None:
+            try:
+                request.settimeout(RelayRequestHandler.timeout)
+                request = self.tls_context.wrap_socket(request, server_side=True)
+            except (ssl.SSLError, TimeoutError, OSError) as exc:
+                if self.log_fn is not None:
+                    peer = _normalize_peer_ip(client_address[0] if client_address else "") or "-"
+                    self.log_fn(f"TLS handshake failed peer={peer}: {exc}")
+                self.shutdown_request(request)
+                return
+        super().process_request_thread(request, client_address)
 
 
 class DiscoveryResponder:

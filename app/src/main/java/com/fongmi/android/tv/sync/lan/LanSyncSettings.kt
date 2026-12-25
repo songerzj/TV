@@ -6,12 +6,14 @@ import androidx.core.content.edit
 import com.fongmi.android.tv.App
 import com.fongmi.android.tv.diagnostics.DiagnosticManager
 import com.fongmi.android.tv.sync.SyncDocument
+import java.net.IDN
+import java.net.InetAddress
 import java.net.URI
 import java.net.URISyntaxException
 import java.util.Locale
 import java.util.UUID
 
-/** Standalone preferences for LAN incremental history sync; never written into sync payloads. */
+/** Standalone preferences for LAN & WAN/IPv6 incremental history sync; never written into sync payloads. */
 object LanSyncSettings {
     private const val PREFS_NAME = "lan-sync"
     private const val WEBDAV_PREFS_NAME = "webdav-sync"
@@ -35,6 +37,11 @@ object LanSyncSettings {
     const val CODE_INVALID_TOKEN = "INVALID_TOKEN"
 
     private const val MAX_NODE_ID_LENGTH = 128
+    private const val MAX_HOSTNAME_LENGTH = 253
+    private val IPV6_CHARS_REGEX = Regex("[0-9a-fA-F:.]+")
+    private val NUMERIC_DOTTED_REGEX = Regex("[0-9.]+")
+    private val DNS_LABEL_REGEX = Regex("[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
+    private val SAFE_PATH_SEGMENT_REGEX = Regex("[A-Za-z0-9._~-]+")
 
     data class Options(
         val enabled: Boolean = false,
@@ -42,7 +49,7 @@ object LanSyncSettings {
         val token: String = "",
         val allowP2pFallback: Boolean = true
     ) {
-        /** Returns true when LAN sync is enabled with a valid ASCII token and a valid (or blank) LAN relay URL. */
+        /** Returns true when sync is enabled with a valid ASCII token and a valid (or blank) relay URL. */
         fun isValid(): Boolean {
             if (!enabled) return false
             if (!isValidToken(token)) return false
@@ -99,8 +106,45 @@ object LanSyncSettings {
         return trimmed.all { it in ' '..'~' }
     }
 
+    /**
+     * Normalizes a user-configured relay URL.
+     *
+     * Supports LAN IPv4/IPv6, global IPv6/IPv4, DDNS hostnames, http/https schemes,
+     * and optional clean reverse-proxy base paths.
+     */
     @JvmStatic
-    fun normalizeRelayUrl(raw: String?): String {
+    fun normalizeRelayUrl(raw: String?): String = normalizeUrl(raw, allowWan = true)
+
+    /**
+     * Normalizes a strict LAN-only P2P peer URL (http only, local IP literal only, no base path).
+     */
+    @JvmStatic
+    fun normalizeLanPeerUrl(raw: String?): String = normalizeUrl(raw, allowWan = false)
+
+    /**
+     * Returns true iff [url] is an HTTP URL targeting a local/private IP literal (no DNS lookup).
+     */
+    @JvmStatic
+    fun isLocalRelayUrl(url: String?): Boolean {
+        val trimmed = url?.trim().orEmpty()
+        if (trimmed.isEmpty()) return false
+        return try {
+            val normalized = normalizeRelayUrl(trimmed)
+            val uri = URI(normalized)
+            if (!"http".equals(uri.scheme, ignoreCase = true)) return false
+            val rawHost = uri.host ?: return false
+            val bareHost = if (rawHost.startsWith("[") && rawHost.endsWith("]")) {
+                rawHost.substring(1, rawHost.length - 1)
+            } else {
+                rawHost
+            }
+            DiagnosticManager.isLocalPeer(bareHost)
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun normalizeUrl(raw: String?, allowWan: Boolean): String {
         val trimmed = raw?.trim().orEmpty()
         if (trimmed.isEmpty()) return ""
         if (trimmed.any { it.code < 0x20 || it.code == 0x7F || it.isWhitespace() }) {
@@ -112,14 +156,12 @@ object LanSyncSettings {
         } catch (e: URISyntaxException) {
             throw IllegalArgumentException("INVALID_RELAY_URL", e)
         }
-        if (!"http".equals(uri.scheme, ignoreCase = true)) {
+        val scheme = uri.scheme?.lowercase(Locale.ROOT) ?: throw IllegalArgumentException("INVALID_RELAY_URL")
+        val validScheme = if (allowWan) (scheme == "http" || scheme == "https") else (scheme == "http")
+        if (!validScheme) {
             throw IllegalArgumentException("INVALID_RELAY_URL")
         }
         if (uri.rawUserInfo != null || uri.rawQuery != null || uri.rawFragment != null) {
-            throw IllegalArgumentException("INVALID_RELAY_URL")
-        }
-        val rawPath = uri.rawPath ?: ""
-        if (rawPath.isNotEmpty() && rawPath != "/") {
             throw IllegalArgumentException("INVALID_RELAY_URL")
         }
         val rawAuthority = uri.rawAuthority ?: throw IllegalArgumentException("INVALID_RELAY_URL")
@@ -132,15 +174,114 @@ object LanSyncSettings {
         if (isBracketed && ':' !in bareHost) {
             throw IllegalArgumentException("INVALID_RELAY_URL")
         }
-        if (bareHost.isEmpty() || !DiagnosticManager.isLocalPeer(bareHost)) {
+        if (bareHost.isEmpty()) {
             throw IllegalArgumentException("INVALID_RELAY_URL")
         }
-        val port = if (uri.port == -1) LanSyncProtocol.DEFAULT_RELAY_PORT else uri.port
-        if (port !in 1..65535) {
+
+        val canonicalHost = if (allowWan) {
+            canonicalizeRelayHost(bareHost, isBracketed)
+        } else {
+            if (!DiagnosticManager.isLocalPeer(bareHost)) {
+                throw IllegalArgumentException("INVALID_RELAY_URL")
+            }
+            if (':' in bareHost) "[${bareHost.lowercase(Locale.ROOT)}]" else bareHost
+        }
+
+        val normalizedPath = normalizeBasePath(uri.rawPath ?: "", allowWan = allowWan)
+        val explicitPort = uri.port
+        if (explicitPort != -1 && explicitPort !in 1..65535) {
             throw IllegalArgumentException("INVALID_RELAY_URL")
         }
-        val canonicalHost = if (':' in bareHost) "[${bareHost.lowercase(Locale.ROOT)}]" else bareHost
-        return "http://$canonicalHost:$port"
+        val portSuffix = when {
+            scheme == "https" && (explicitPort == -1 || explicitPort == 443) -> ""
+            scheme == "https" -> ":$explicitPort"
+            explicitPort == -1 -> ":${LanSyncProtocol.DEFAULT_RELAY_PORT}"
+            else -> ":$explicitPort"
+        }
+        return "$scheme://$canonicalHost$portSuffix$normalizedPath"
+    }
+
+    private fun canonicalizeRelayHost(bareHost: String, isBracketed: Boolean): String {
+        if (isBracketed || ':' in bareHost) {
+            if (!isBracketed || !IPV6_CHARS_REGEX.matches(bareHost)) {
+                throw IllegalArgumentException("INVALID_RELAY_URL")
+            }
+            val parsed = try {
+                InetAddress.getByName(bareHost)
+            } catch (e: Exception) {
+                throw IllegalArgumentException("INVALID_RELAY_URL", e)
+            }
+            if (parsed.isAnyLocalAddress) {
+                throw IllegalArgumentException("INVALID_RELAY_URL")
+            }
+            return "[${bareHost.lowercase(Locale.ROOT)}]"
+        }
+        if (NUMERIC_DOTTED_REGEX.matches(bareHost)) {
+            if (!isValidIpv4Literal(bareHost)) {
+                throw IllegalArgumentException("INVALID_RELAY_URL")
+            }
+            val parsed = try {
+                InetAddress.getByName(bareHost)
+            } catch (e: Exception) {
+                throw IllegalArgumentException("INVALID_RELAY_URL", e)
+            }
+            if (parsed.isAnyLocalAddress) {
+                throw IllegalArgumentException("INVALID_RELAY_URL")
+            }
+            return bareHost
+        }
+        val asciiHost = try {
+            IDN.toASCII(bareHost, IDN.USE_STD3_ASCII_RULES).lowercase(Locale.ROOT)
+        } catch (e: IllegalArgumentException) {
+            throw IllegalArgumentException("INVALID_RELAY_URL", e)
+        }
+        if (asciiHost.isEmpty() || asciiHost.length > MAX_HOSTNAME_LENGTH) {
+            throw IllegalArgumentException("INVALID_RELAY_URL")
+        }
+        if (asciiHost.startsWith(".") || asciiHost.endsWith(".")) {
+            throw IllegalArgumentException("INVALID_RELAY_URL")
+        }
+        val labels = asciiHost.split('.')
+        if (labels.any { it.isEmpty() || !DNS_LABEL_REGEX.matches(it) }) {
+            throw IllegalArgumentException("INVALID_RELAY_URL")
+        }
+        if (labels.all { label -> label.all { it.isDigit() } }) {
+            throw IllegalArgumentException("INVALID_RELAY_URL")
+        }
+        return asciiHost
+    }
+
+    private fun isValidIpv4Literal(host: String): Boolean {
+        val parts = host.split('.')
+        if (parts.size != 4) return false
+        return parts.all { part ->
+            if (part.isEmpty() || part.length > 3) return false
+            if (part.length > 1 && part.startsWith("0")) return false
+            val num = part.toIntOrNull() ?: return false
+            num in 0..255
+        }
+    }
+
+    private fun normalizeBasePath(rawPath: String, allowWan: Boolean): String {
+        if (rawPath.isEmpty() || rawPath == "/") return ""
+        if (!allowWan) {
+            throw IllegalArgumentException("INVALID_RELAY_URL")
+        }
+        if (rawPath.contains("//") || rawPath.contains('\\') || rawPath.contains('%')) {
+            throw IllegalArgumentException("INVALID_RELAY_URL")
+        }
+        val trimmed = rawPath.trimEnd('/')
+        if (trimmed.isEmpty()) return ""
+        val segments = trimmed.removePrefix("/").split('/')
+        if (segments.any { it.isEmpty() || it == "." || it == ".." || !SAFE_PATH_SEGMENT_REGEX.matches(it) }) {
+            throw IllegalArgumentException("INVALID_RELAY_URL")
+        }
+        val normalized = "/" + segments.joinToString("/")
+        if (normalized == "/lan-sync/v1") return ""
+        if (normalized.endsWith("/lan-sync/v1")) {
+            return normalized.removeSuffix("/lan-sync/v1")
+        }
+        return normalized
     }
 
     @JvmStatic
@@ -294,14 +435,14 @@ object LanSyncSettings {
         val stored = prefs.getString(KEY_CACHED_RELAY_URL, "").orEmpty()
         if (stored.isBlank()) return ""
         return try {
-            normalizeRelayUrl(stored)
+            normalizeLanPeerUrl(stored)
         } catch (_: IllegalArgumentException) {
             ""
         }
     }
 
     internal fun writeCachedRelayUrl(prefs: SharedPreferences, url: String) {
-        val normalized = normalizeRelayUrl(url)
+        val normalized = normalizeLanPeerUrl(url)
         prefs.edit {
             if (normalized.isEmpty()) {
                 remove(KEY_CACHED_RELAY_URL)

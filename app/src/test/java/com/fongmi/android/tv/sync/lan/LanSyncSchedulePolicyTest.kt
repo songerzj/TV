@@ -2036,6 +2036,7 @@ class LanSyncSchedulePolicyTest {
             }
         },
         isLanConnected: () -> Boolean = { true },
+        isNetworkConnected: () -> Boolean = isLanConnected,
         isServerRunning: () -> Boolean = { true },
         serverPort: () -> Int = { 9978 },
         deviceTypeProvider: () -> Int = { 0 },
@@ -2058,6 +2059,7 @@ class LanSyncSchedulePolicyTest {
         scanner = scanner,
         responderFactory = responderFactory,
         isLanConnected = isLanConnected,
+        isNetworkConnected = isNetworkConnected,
         isServerRunning = isServerRunning,
         serverPort = serverPort,
         deviceTypeProvider = deviceTypeProvider,
@@ -2070,6 +2072,94 @@ class LanSyncSchedulePolicyTest {
         workerExecutor = workerExecutor,
         scheduleDelayed = scheduleDelayed
     )
+
+    @Test
+    fun wanDdnsRelayAutoSyncsOverCellularWithWanTimeoutsAndForwardsInfoToken() {
+        val localStore = InMemoryLocalStore()
+        val journal = InMemoryJournalStore()
+        val wanRelayUrl = "https://home.ddns.example:9979"
+        val wanRelay = FakeRemoteNode("relay-wan", "Home-PC", LanSyncCoordinator.ROLE_RELAY, testToken)
+        wanRelay.seed(sampleEntry("wan-ep-1", rev = 2000L, position = 90_000L))
+
+        val recordedTimeouts = CopyOnWriteArrayList<Pair<Long, Long>>()
+        val recordedInfoTokens = CopyOnWriteArrayList<String>()
+        val scanCalls = AtomicInteger(0)
+
+        val manager = createManager(
+            optionsProvider = { LanSyncSettings.Options(true, wanRelayUrl, testToken, true) },
+            cachedRelayProvider = { "http://192.168.1.10:9979" },
+            localStore = localStore,
+            journal = journal,
+            isLanConnected = { false }, // Phone on 5G cellular
+            isNetworkConnected = { true },
+            scanner = { _, _, _ ->
+                scanCalls.incrementAndGet()
+                emptyList()
+            },
+            clientFactory = { connectMs, readMs ->
+                recordedTimeouts.add(connectMs to readMs)
+                object : LanSyncCoordinator.RemoteClient {
+                    override fun info(baseUrl: String): LanSyncProtocol.NodeInfo = throw AssertionError("Must pass token")
+                    override fun info(baseUrl: String, token: String): LanSyncProtocol.NodeInfo {
+                        recordedInfoTokens.add(token)
+                        if (baseUrl != wanRelayUrl) throw IOException("unexpected $baseUrl")
+                        return wanRelay.info()
+                    }
+                    override fun pull(baseUrl: String, since: Long, limit: Int, token: String) = wanRelay.pull(since, limit, token)
+                    override fun push(baseUrl: String, request: LanSyncProtocol.PushRequest, token: String) = wanRelay.push(request, token)
+                }
+            },
+            workerExecutor = Executor { it.run() }
+        )
+
+        manager.onAppForeground()
+        waitIdle(manager)
+
+        assertEquals(0, scanCalls.get())
+        assertEquals(listOf(LanSyncTransport.WAN_CONNECT_TIMEOUT_MS to LanSyncTransport.WAN_READ_TIMEOUT_MS), recordedTimeouts)
+        assertEquals(listOf(testToken), recordedInfoTokens)
+        assertEquals(1, localStore.snapshot().entries.size)
+    }
+
+    @Test
+    fun rateLimitedWanRelayFailsFastWithoutP2pFallback() {
+        val localStore = InMemoryLocalStore()
+        val journal = InMemoryJournalStore()
+        val wanRelayUrl = "http://[240e:3b4:1234::1]:9979"
+        val scanCalls = AtomicInteger(0)
+        var captured: LanSyncManager.SyncResult? = null
+
+        val manager = createManager(
+            optionsProvider = { LanSyncSettings.Options(true, wanRelayUrl, testToken, true) },
+            localStore = localStore,
+            journal = journal,
+            isLanConnected = { true },
+            isNetworkConnected = { true },
+            scanner = { _, _, _ ->
+                scanCalls.incrementAndGet()
+                emptyList()
+            },
+            clientFactory = { _, _ ->
+                object : LanSyncCoordinator.RemoteClient {
+                    override fun info(baseUrl: String): LanSyncProtocol.NodeInfo =
+                        throw LanSyncCoordinator.Failure(LanSyncCoordinator.CODE_RATE_LIMITED)
+                    override fun pull(baseUrl: String, since: Long, limit: Int, token: String) =
+                        throw AssertionError("Must not pull after 429")
+                    override fun push(baseUrl: String, request: LanSyncProtocol.PushRequest, token: String) =
+                        throw AssertionError("Must not push after 429")
+                }
+            },
+            workerExecutor = Executor { it.run() }
+        )
+
+        manager.syncNow { captured = it }
+        waitIdle(manager)
+
+        assertNotNull(captured)
+        assertFalse(captured!!.success)
+        assertEquals(LanSyncCoordinator.CODE_RATE_LIMITED, captured!!.errorCode)
+        assertEquals(0, scanCalls.get())
+    }
 
     private fun waitIdle(manager: LanSyncManager) {
         val deadline = System.currentTimeMillis() + 5_000L

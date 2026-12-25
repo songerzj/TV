@@ -194,6 +194,7 @@ class LanSyncManager internal constructor(
     private val scanner: (String, String, Long) -> List<LanSyncDiscovery.DiscoveredNode>,
     private val responderFactory: (Int, () -> LanSyncProtocol.DiscoveryPacket?) -> ResponderHandle,
     private val isLanConnected: () -> Boolean,
+    private val isNetworkConnected: () -> Boolean = isLanConnected,
     private val isServerRunning: () -> Boolean,
     private val serverPort: () -> Int,
     private val deviceTypeProvider: () -> Int,
@@ -551,10 +552,11 @@ class LanSyncManager internal constructor(
     }
 
     private fun dispatchAutoSync() {
-        if (!safeOptions().isValid()) return
+        val options = safeOptions()
+        if (!options.isValid()) return
         val now = clock()
         if (!policy.canAutoSync(now)) return
-        if (!isLanConnected()) return
+        if (!canAutoSyncOnCurrentNetwork(options)) return
         val generation: Long? = synchronized(runLock) {
             val currentGen = cancelGeneration.get()
             if (queuedOrActiveRuns > 0 && activeRunGeneration == currentGen) {
@@ -728,9 +730,10 @@ class LanSyncManager internal constructor(
             if (manual) throw LanSyncCoordinator.Failure(CODE_INVALID_RELAY_URL)
             return null
         }
-        if (!manual && !isLanConnected()) {
+        if (!manual && !canAutoSyncOnCurrentNetwork(options)) {
             return null
         }
+        val allowLanAccess = manual || isLanConnected()
         val selfNodeId = safeNodeId()
         if (selfNodeId.isEmpty()) {
             throw LanSyncCoordinator.Failure(LanSyncCoordinator.CODE_LOCAL_STORE_ERROR)
@@ -756,6 +759,7 @@ class LanSyncManager internal constructor(
         var relayUnreachable = false
 
         fun scanAndUpdateCache() {
+            if (!allowLanAccess) return
             checkNotCanceled(generation)
             val found = scanner(selfNodeId, expectedGroupHash, AUTO_SCAN_TIMEOUT_MS)
             scannedThisPass = true
@@ -766,11 +770,23 @@ class LanSyncManager internal constructor(
         fun tryRelays(candidates: List<String>): Pair<LanSyncCoordinator.SyncOutcome, String>? {
             for (url in candidates) {
                 if (url.isBlank() || !triedRelayUrls.add(url)) continue
+                val isLocalRelay = LanSyncSettings.isLocalRelayUrl(url)
+                if (!allowLanAccess && isLocalRelay) continue
                 checkNotCanceled(generation)
                 relayAttempted = true
+                val connectTimeoutMs = if (isLocalRelay) {
+                    LanSyncTransport.DEFAULT_CONNECT_TIMEOUT_MS
+                } else {
+                    LanSyncTransport.WAN_CONNECT_TIMEOUT_MS
+                }
+                val readTimeoutMs = if (isLocalRelay) {
+                    LanSyncTransport.DEFAULT_READ_TIMEOUT_MS
+                } else {
+                    LanSyncTransport.WAN_READ_TIMEOUT_MS
+                }
                 val transport = createTransport(
-                    LanSyncTransport.DEFAULT_CONNECT_TIMEOUT_MS,
-                    LanSyncTransport.DEFAULT_READ_TIMEOUT_MS,
+                    connectTimeoutMs,
+                    readTimeoutMs,
                     generation,
                     mergingJournal
                 )
@@ -814,6 +830,16 @@ class LanSyncManager internal constructor(
 
         fun tryPeers(peerUrls: List<String>): LanSyncCoordinator.SyncOutcome {
             checkNotCanceled(generation)
+            val safeLanPeers = peerUrls.mapNotNull { candidate ->
+                try {
+                    LanSyncSettings.normalizeLanPeerUrl(candidate).takeIf { it.isNotEmpty() }
+                } catch (_: IllegalArgumentException) {
+                    null
+                }
+            }
+            if (safeLanPeers.isEmpty()) {
+                throw LanSyncCoordinator.Failure(LanSyncCoordinator.CODE_NO_REACHABLE_TARGET)
+            }
             val peerTransport = createTransport(
                 P2P_CONNECT_TIMEOUT_MS,
                 LanSyncTransport.DEFAULT_READ_TIMEOUT_MS,
@@ -825,7 +851,7 @@ class LanSyncManager internal constructor(
                 journal = mergingJournal,
                 client = peerTransport,
                 relayUrls = emptyList(),
-                peerUrls = peerUrls,
+                peerUrls = safeLanPeers,
                 allowP2pFallback = true,
                 selfNodeId = selfNodeId,
                 token = options.token,
@@ -836,7 +862,8 @@ class LanSyncManager internal constructor(
         // Phase 1: Relay attempt (bypassed during automatic cooldown window so P2P fallback is immediate).
         val shouldTryRelay = manual || !policy.isRelayInCooldown(startNow)
         if (shouldTryRelay) {
-            if (configuredRelay.isEmpty() &&
+            if (allowLanAccess &&
+                configuredRelay.isEmpty() &&
                 cachedRelay.isEmpty() &&
                 cachedMatchingRelays(expectedGroupHash, selfNodeId, startNow).isEmpty() &&
                 (manual || !isEmptyRelayScanInCooldown(startNow))
@@ -853,8 +880,8 @@ class LanSyncManager internal constructor(
             )
             var relayHit = tryRelays(initialRelays)
 
-            // If configured/cached relay was unreachable (e.g. DHCP IP change), do one scan for a fresh relay.
-            if (relayHit == null && relayUnreachable && !scannedThisPass) {
+            // If configured/cached relay was unreachable (e.g. DHCP IP change or hairpin issue), do one LAN scan.
+            if (allowLanAccess && relayHit == null && relayUnreachable && !scannedThisPass) {
                 scanAndUpdateCache()
                 val discoveredRelays = cachedMatchingRelays(expectedGroupHash, selfNodeId, clock())
                 relayHit = tryRelays(discoveredRelays)
@@ -873,8 +900,8 @@ class LanSyncManager internal constructor(
             }
         }
 
-        // Phase 2: P2P fallback when enabled.
-        if (!options.allowP2pFallback) {
+        // Phase 2: P2P fallback when enabled and allowed on current network.
+        if (!options.allowP2pFallback || !allowLanAccess) {
             observeLocalOnce(lockedStore, mergingJournal, selfNodeId, clock())
             throw LanSyncCoordinator.Failure(LanSyncCoordinator.CODE_NO_REACHABLE_TARGET)
         }
@@ -953,8 +980,10 @@ class LanSyncManager internal constructor(
             }
         }
         return object : LanSyncCoordinator.RemoteClient {
-            override fun info(baseUrl: String): LanSyncProtocol.NodeInfo {
-                val info = client.info(baseUrl)
+            override fun info(baseUrl: String): LanSyncProtocol.NodeInfo = info(baseUrl, "")
+
+            override fun info(baseUrl: String, token: String): LanSyncProtocol.NodeInfo {
+                val info = client.info(baseUrl, token)
                 session.setCurrentTargetNodeId(info.nodeId)
                 return info
             }
@@ -1408,10 +1437,19 @@ class LanSyncManager internal constructor(
     private fun isFatalRelayFailure(code: String): Boolean =
         code == LanSyncCoordinator.CODE_AUTH_MISMATCH ||
             code == LanSyncCoordinator.CODE_UNAUTHORIZED ||
+            code == LanSyncCoordinator.CODE_RATE_LIMITED ||
             code == LanSyncCoordinator.CODE_SYNC_CANCELED ||
             code == LanSyncCoordinator.CODE_TOKEN_REQUIRED ||
             code == LanSyncSettings.CODE_INVALID_TOKEN ||
             code == LanSyncCoordinator.CODE_LOCAL_STORE_ERROR
+
+    private fun hasWanConfiguredRelay(options: LanSyncSettings.Options): Boolean {
+        val relay = options.relayUrl.trim()
+        return relay.isNotEmpty() && !LanSyncSettings.isLocalRelayUrl(relay)
+    }
+
+    private fun canAutoSyncOnCurrentNetwork(options: LanSyncSettings.Options): Boolean =
+        if (hasWanConfiguredRelay(options)) isNetworkConnected() else isLanConnected()
 
     private fun checkNotCanceled(generation: Long) {
         if (generation != cancelGeneration.get() || Thread.currentThread().isInterrupted) {
@@ -1539,6 +1577,7 @@ class LanSyncManager internal constructor(
                 }
             },
             isLanConnected = ::defaultIsLanConnected,
+            isNetworkConnected = ::defaultIsNetworkConnected,
             isServerRunning = { Server.get().isRunning },
             serverPort = { Proxy.getPort() },
             deviceTypeProvider = { Product.getDeviceType() },
@@ -1573,6 +1612,26 @@ class LanSyncManager internal constructor(
             if (hasLan) return true
             if (caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) return false
             return true
+        }
+
+        private fun defaultIsNetworkConnected(): Boolean {
+            val app = App.get() ?: return false
+            val cm = app.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return true
+            val active = try {
+                cm.activeNetwork
+            } catch (_: SecurityException) {
+                return true
+            } ?: return false
+            val caps = try {
+                cm.getNetworkCapabilities(active)
+            } catch (_: SecurityException) {
+                return true
+            } ?: return false
+            return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) ||
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) ||
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) ||
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
         }
     }
 }

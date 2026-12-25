@@ -17,6 +17,7 @@ object LanSyncCoordinator {
     const val CODE_TOKEN_REQUIRED = "TOKEN_REQUIRED"
     const val CODE_AUTH_MISMATCH = "AUTH_MISMATCH"
     const val CODE_UNAUTHORIZED = "UNAUTHORIZED"
+    const val CODE_RATE_LIMITED = "RATE_LIMITED"
     const val CODE_PROTOCOL_MISMATCH = "PROTOCOL_MISMATCH"
     const val CODE_SELF_TARGET = "SELF_TARGET"
     const val CODE_NO_REACHABLE_TARGET = "NO_REACHABLE_TARGET"
@@ -49,6 +50,9 @@ object LanSyncCoordinator {
     interface RemoteClient {
         @Throws(IOException::class)
         fun info(baseUrl: String): LanSyncProtocol.NodeInfo
+
+        @Throws(IOException::class)
+        fun info(baseUrl: String, token: String): LanSyncProtocol.NodeInfo = info(baseUrl)
 
         @Throws(IOException::class)
         fun pull(baseUrl: String, since: Long, limit: Int, token: String): LanSyncProtocol.ChangesPage
@@ -254,7 +258,7 @@ object LanSyncCoordinator {
         if (target.nodeId.isNotEmpty() && target.nodeId == selfNodeId) throw Failure(CODE_SELF_TARGET)
 
         // 1. Preflight /info validation.
-        val info = callRemote { client.info(target.baseUrl) }
+        val info = callRemote { client.info(target.baseUrl, token) }
         if (info.protocol != LanSyncProtocol.PROTOCOL) throw Failure(CODE_PROTOCOL_MISMATCH)
         if (info.nodeId == selfNodeId) throw Failure(CODE_SELF_TARGET)
         if (!info.authRequired || !LanSyncProtocol.tokenMatches(expectedGroupHash, info.groupHash)) {
@@ -507,6 +511,7 @@ object LanSyncCoordinator {
     private fun isFatalRelayFailure(code: String): Boolean =
         code == CODE_AUTH_MISMATCH ||
             code == CODE_UNAUTHORIZED ||
+            code == CODE_RATE_LIMITED ||
             code == CODE_SYNC_CANCELED ||
             code == CODE_TOKEN_REQUIRED ||
             code == CODE_LOCAL_STORE_ERROR

@@ -4,7 +4,7 @@
     <string name="lan_sync_title">局域网历史同步</string>
     <string name="lan_sync_enable">启用局域网增量历史同步</string>
     <string name="lan_sync_allow_p2p">中继不可用时允许 P2P 直连回退</string>
-    <string name="lan_sync_relay_url">中继服务地址（可选，如 http://192.168.1.10:9979）</string>
+    <string name="lan_sync_relay_url">中继服务地址（可选，支持局域网/IPv6/DDNS，如 https://home.example.com:9979）</string>
     <string name="lan_sync_scan">扫描局域网服务</string>
     <string name="lan_sync_scanning">正在扫描局域网…</string>
     <string name="lan_sync_scan_title">发现的局域网服务</string>
@@ -32,9 +32,10 @@
     <string name="lan_sync_enable_first">请先启用局域网增量历史同步。</string>
     <string name="lan_sync_token_required">请填写同步密码。</string>
     <string name="lan_sync_invalid_token">同步密码仅支持可打印 ASCII 字符。</string>
-    <string name="lan_sync_invalid_url">请输入有效的局域网 HTTP 中继地址（如 http://192.168.1.10:9979）。</string>
+    <string name="lan_sync_invalid_url">请输入有效的 HTTP/HTTPS 中继地址（支持局域网 IP、[IPv6] 或 DDNS 域名）。</string>
     <string name="lan_sync_auth_error">同步密码与目标服务不一致，请检查密码。</string>
-    <string name="lan_sync_no_target">未找到可连接的局域网中继或直连设备。</string>
+    <string name="lan_sync_rate_limited">密码校验失败次数过多，中继已临时限流，请约 1 分钟后重试。</string>
+    <string name="lan_sync_no_target">未找到可连接的中继服务或局域网直连设备。</string>
     <string name="lan_sync_busy">已有同步任务正在运行。</string>
-    <string name="lan_sync_error">同步失败，请检查局域网连接与设置。</string>
+    <string name="lan_sync_error">同步失败，请检查网络连接与中继设置。</string>
 </resources>

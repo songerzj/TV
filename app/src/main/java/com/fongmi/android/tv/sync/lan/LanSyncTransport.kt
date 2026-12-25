@@ -22,14 +22,16 @@ import java.util.concurrent.TimeUnit
 import javax.net.SocketFactory
 
 /**
- * Bounded LAN-only HTTP transport for incremental playback history sync.
+ * Bounded HTTP/HTTPS transport for incremental playback history sync.
  *
- * Validates every target URL against [LanSyncSettings.normalizeRelayUrl] before dialing,
+ * Validates every target URL against [LanSyncSettings.normalizeRelayUrl] (or strict
+ * [LanSyncSettings.normalizeLanPeerUrl] when [allowWan] is false) before dialing,
  * disables HTTP/HTTPS redirects and system proxies, and bounds all response reads in memory.
  */
 class LanSyncTransport @JvmOverloads constructor(
     connectTimeoutMs: Long = DEFAULT_CONNECT_TIMEOUT_MS,
-    readTimeoutMs: Long = DEFAULT_READ_TIMEOUT_MS
+    readTimeoutMs: Long = DEFAULT_READ_TIMEOUT_MS,
+    private val allowWan: Boolean = true
 ) : LanSyncCoordinator.RemoteClient {
 
     private val client: OkHttpClient = BASE_CLIENT.newBuilder()
@@ -50,19 +52,22 @@ class LanSyncTransport @JvmOverloads constructor(
     }
 
     @Throws(IOException::class)
-    override fun info(baseUrl: String): LanSyncProtocol.NodeInfo {
+    override fun info(baseUrl: String): LanSyncProtocol.NodeInfo = info(baseUrl, "")
+
+    @Throws(IOException::class)
+    override fun info(baseUrl: String, token: String): LanSyncProtocol.NodeInfo {
         checkNotCanceled()
         val base = validateBaseUrl(baseUrl)
-        val endpoint = base.newBuilder()
-            .encodedPath(LanSyncProtocol.PATH_INFO)
-            .build()
-        val request = Request.Builder()
+        val endpoint = buildEndpoint(base, LanSyncProtocol.PATH_INFO)
+        val builder = Request.Builder()
             .url(endpoint)
             .header("Cache-Control", "no-cache")
             .header("Accept", "application/json")
             .get()
-            .build()
-        val bodyText = executeAndReadBody(request, MAX_METADATA_RESPONSE_BYTES)
+        if (token.isNotBlank()) {
+            attachToken(builder, token)
+        }
+        val bodyText = executeAndReadBody(builder.build(), MAX_METADATA_RESPONSE_BYTES)
         return try {
             LanSyncProtocol.NodeInfo.decode(bodyText)
         } catch (e: RuntimeException) {
@@ -83,8 +88,7 @@ class LanSyncTransport @JvmOverloads constructor(
     ): LanSyncProtocol.ChangesPage {
         checkNotCanceled()
         val base = validateBaseUrl(baseUrl)
-        val endpoint = base.newBuilder()
-            .encodedPath(LanSyncProtocol.PATH_CHANGES)
+        val endpoint = buildEndpoint(base, LanSyncProtocol.PATH_CHANGES).newBuilder()
             .addQueryParameter("since", since.toString())
             .addQueryParameter("limit", limit.toString())
             .build()
@@ -114,9 +118,7 @@ class LanSyncTransport @JvmOverloads constructor(
     ): LanSyncProtocol.PushResponse {
         checkNotCanceled()
         val base = validateBaseUrl(baseUrl)
-        val endpoint = base.newBuilder()
-            .encodedPath(LanSyncProtocol.PATH_CHANGES)
-            .build()
+        val endpoint = buildEndpoint(base, LanSyncProtocol.PATH_CHANGES)
         val payloadBytes = request.encode().toByteArray(Charsets.UTF_8)
         val builder = Request.Builder()
             .url(endpoint)
@@ -136,9 +138,20 @@ class LanSyncTransport @JvmOverloads constructor(
         }
     }
 
+    private fun buildEndpoint(base: HttpUrl, apiPath: String): HttpUrl {
+        val prefix = base.encodedPath.trimEnd('/')
+        return base.newBuilder()
+            .encodedPath(prefix + apiPath)
+            .build()
+    }
+
     private fun validateBaseUrl(baseUrl: String): HttpUrl {
         val normalized = try {
-            LanSyncSettings.normalizeRelayUrl(baseUrl)
+            if (allowWan) {
+                LanSyncSettings.normalizeRelayUrl(baseUrl)
+            } else {
+                LanSyncSettings.normalizeLanPeerUrl(baseUrl)
+            }
         } catch (e: IllegalArgumentException) {
             throw LanSyncCoordinator.Failure(CODE_INVALID_TARGET_URL, CODE_INVALID_TARGET_URL, e)
         }
@@ -175,6 +188,9 @@ class LanSyncTransport @JvmOverloads constructor(
                 val code = response.code
                 if (code == 401) {
                     throw LanSyncCoordinator.Failure(LanSyncCoordinator.CODE_UNAUTHORIZED)
+                }
+                if (code == 429) {
+                    throw LanSyncCoordinator.Failure(LanSyncCoordinator.CODE_RATE_LIMITED)
                 }
                 if (code !in 200..299) {
                     throw LanSyncCoordinator.Failure("HTTP_$code")
@@ -278,6 +294,8 @@ class LanSyncTransport @JvmOverloads constructor(
     companion object {
         const val DEFAULT_CONNECT_TIMEOUT_MS = 1500L
         const val DEFAULT_READ_TIMEOUT_MS = 4000L
+        const val WAN_CONNECT_TIMEOUT_MS = 6000L
+        const val WAN_READ_TIMEOUT_MS = 12000L
         const val CODE_INVALID_TARGET_URL = "INVALID_TARGET_URL"
 
         private const val MAX_METADATA_RESPONSE_BYTES = 16 * 1024
