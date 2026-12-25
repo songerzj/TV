@@ -19,6 +19,14 @@ on:
         description: "更新说明；留空使用当前提交标题"
         required: false
         type: string
+      use_temp_signing:
+        description: "缺少正式密钥时使用临时签名（仅限手动触发，不发布 OTA 清单）"
+        type: boolean
+        default: false
+      arm64_only:
+        description: "仅构建 ARM64 标准版（TV + 手机 + 中继 zip，跳过 ARMv7 与共存版）"
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -100,12 +108,28 @@ jobs:
           TRAKT_CLIENT_ID: ${{ vars.TRAKT_CLIENT_ID || secrets.TRAKT_CLIENT_ID }}
           ASSRT_API_TOKEN: ${{ secrets.ASSRT_API_TOKEN }}
           TMDB_LOGO_SIZE: ${{ vars.TMDB_LOGO_SIZE }}
+          ALLOW_TEMP_SIGNING: ${{ github.event_name == 'workflow_dispatch' && inputs.use_temp_signing }}
         run: |
-          if [ -z "$KEYSTORE_BASE64" ] || [ -z "$KEY_ALIAS" ] || [ -z "$STORE_PASSWORD" ] || [ -z "$KEY_PASSWORD" ]; then
+          if [ -n "$KEYSTORE_BASE64" ] && [ -n "$KEY_ALIAS" ] && [ -n "$STORE_PASSWORD" ] && [ -n "$KEY_PASSWORD" ]; then
+            echo "$KEYSTORE_BASE64" | base64 --decode > release.jks
+            echo "USED_TEMP_SIGNING=false" >> "$GITHUB_ENV"
+          elif [ "$ALLOW_TEMP_SIGNING" = "true" ]; then
+            KEY_ALIAS="temp-release"
+            STORE_PASSWORD="temp-release-pass"
+            KEY_PASSWORD="temp-release-pass"
+            keytool -genkeypair -noprompt \
+              -keystore release.jks \
+              -storetype PKCS12 \
+              -alias "$KEY_ALIAS" \
+              -keyalg RSA -keysize 2048 -validity 3650 \
+              -storepass "$STORE_PASSWORD" -keypass "$KEY_PASSWORD" \
+              -dname "CN=TV Temp Build, O=songerzj, C=CN"
+            echo "USED_TEMP_SIGNING=true" >> "$GITHUB_ENV"
+            echo "::warning::Using temporary build signing key because formal signing secrets are not configured."
+          else
             echo "::error::Missing Android signing secrets. Configure KEYSTORE_BASE64, KEY_ALIAS, STORE_PASSWORD (and optional KEY_PASSWORD) in Settings -> Secrets and variables -> Actions." >&2
             exit 1
           fi
-          echo "$KEYSTORE_BASE64" | base64 --decode > release.jks
           {
             echo "storeFile=../release.jks"
             echo "keyAlias=$KEY_ALIAS"
@@ -124,38 +148,71 @@ jobs:
         env:
           MEDIA3_SOURCE_DIR: ${{ github.workspace }}/.media3
           TV_OTA_REPOSITORY: ${{ github.repository }}
+          ARM64_ONLY: ${{ github.event_name == 'workflow_dispatch' && inputs.arm64_only }}
         run: |
-          ./gradlew -I "$RUNNER_TEMP/tv-sdk-compat.init.gradle" \
-            assembleLeanbackArm64_v8aRelease assembleLeanbackArmeabi_v7aRelease \
-            assembleMobileArm64_v8aRelease assembleMobileArmeabi_v7aRelease \
-            --no-daemon --build-cache --max-workers=2
+          if [ "$ARM64_ONLY" = "true" ]; then
+            ./gradlew -I "$RUNNER_TEMP/tv-sdk-compat.init.gradle" \
+              assembleLeanbackArm64_v8aRelease assembleMobileArm64_v8aRelease \
+              --no-daemon --build-cache --max-workers=2
+          else
+            ./gradlew -I "$RUNNER_TEMP/tv-sdk-compat.init.gradle" \
+              assembleLeanbackArm64_v8aRelease assembleLeanbackArmeabi_v7aRelease \
+              assembleMobileArm64_v8aRelease assembleMobileArmeabi_v7aRelease \
+              --no-daemon --build-cache --max-workers=2
+          fi
 
       - name: Validate APKs and generate OTA manifests
         env:
           RELEASE_NOTES: ${{ inputs.release_notes }}
           RELEASE_REPOSITORY: ${{ github.repository }}
           RELEASE_TAG: build-${{ github.run_id }}-${{ github.run_attempt }}
+          ARM64_ONLY: ${{ github.event_name == 'workflow_dispatch' && inputs.arm64_only }}
         run: |
           python3 -m unittest discover -s tools/tests -p 'test_ota_release.py'
-          if [ -z "$RELEASE_NOTES" ]; then
-            RELEASE_NOTES="$(git log -1 --pretty=%s)"
+          APKSIGNER="$(find "${ANDROID_HOME}/build-tools" -name apksigner | sort -V | tail -n 1)"
+          if [ "$ARM64_ONLY" = "true" ] || [ "$USED_TEMP_SIGNING" = "true" ]; then
+            python3 - <<'PY'
+          import importlib.util, os
+          from pathlib import Path
+
+          spec = importlib.util.spec_from_file_location("ota_release", Path("tools/ota-release.py"))
+          ota = importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(ota)
+
+          arm64_only = os.environ.get("ARM64_ONLY") == "true"
+          abis = [("arm64_v8a", "arm64-v8a")] if arm64_only else [("arm64_v8a", "arm64-v8a"), ("armeabi_v7a", "armeabi-v7a")]
+          for mode in ("leanback", "mobile"):
+              for abi, native in abis:
+                  apk = Path("app/build/outputs/apk") / f"{mode}{abi[0].upper()}{abi[1:]}" / "release" / f"{mode}-{abi}.apk"
+                  info = ota.verify_apk(apk, native)
+                  print(f"Verified {apk.name}: size={info['size']} sha256={info['sha256']}")
+          PY
+            for apk in app/build/outputs/apk/*/release/leanback-*.apk app/build/outputs/apk/*/release/mobile-*.apk; do
+              "$APKSIGNER" verify --verbose "$apk"
+            done
+          else
+            if [ -z "$RELEASE_NOTES" ]; then
+              RELEASE_NOTES="$(git log -1 --pretty=%s)"
+            fi
+            python3 tools/ota-release.py manifest \
+              --apk-root app/build/outputs/apk \
+              --repository "$RELEASE_REPOSITORY" \
+              --tag "$RELEASE_TAG" \
+              --mode leanback \
+              --desc="$RELEASE_NOTES" \
+              --output app/build/outputs/ota/leanback.json
+            python3 tools/ota-release.py manifest \
+              --apk-root app/build/outputs/apk \
+              --repository "$RELEASE_REPOSITORY" \
+              --tag "$RELEASE_TAG" \
+              --mode mobile \
+              --desc="$RELEASE_NOTES" \
+              --output app/build/outputs/ota/mobile.json
           fi
-          python3 tools/ota-release.py manifest \
-            --apk-root app/build/outputs/apk \
-            --repository "$RELEASE_REPOSITORY" \
-            --tag "$RELEASE_TAG" \
-            --mode leanback \
-            --desc="$RELEASE_NOTES" \
-            --output app/build/outputs/ota/leanback.json
-          python3 tools/ota-release.py manifest \
-            --apk-root app/build/outputs/apk \
-            --repository "$RELEASE_REPOSITORY" \
-            --tag "$RELEASE_TAG" \
-            --mode mobile \
-            --desc="$RELEASE_NOTES" \
-            --output app/build/outputs/ota/mobile.json
 
       - name: Stage default APKs
+        env:
+          ARM64_ONLY: ${{ github.event_name == 'workflow_dispatch' && inputs.arm64_only }}
         run: |
           mkdir -p dist
           count=0
@@ -163,15 +220,21 @@ jobs:
             cp "$apk" dist/
             count=$((count + 1))
           done
-          test "$count" -eq 4
+          if [ "$ARM64_ONLY" = "true" ]; then
+            test "$count" -eq 2
+          else
+            test "$count" -eq 4
+          fi
 
       - name: Build coexist APKs
+        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.arm64_only) }}
         env:
           MEDIA3_SOURCE_DIR: ${{ github.workspace }}/.media3
           TV_OTA_REPOSITORY: ${{ github.repository }}
         run: ./gradlew -I "$RUNNER_TEMP/tv-sdk-compat.init.gradle" -PtvApplicationId=com.wobuhui666.android.tv assembleLeanbackArm64_v8aRelease assembleLeanbackArmeabi_v7aRelease --no-daemon --build-cache --max-workers=2
 
       - name: Stage coexist APKs
+        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.arm64_only) }}
         run: |
           count=0
           for apk in app/build/outputs/apk/*/release/leanback-*-coexist.apk; do
@@ -182,6 +245,7 @@ jobs:
           test "$count" -eq 2
 
       - name: Generate coexist OTA manifest
+        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.arm64_only) && env.USED_TEMP_SIGNING != 'true' }}
         env:
           RELEASE_NOTES: ${{ inputs.release_notes }}
           RELEASE_REPOSITORY: ${{ github.repository }}
@@ -226,8 +290,69 @@ jobs:
           PY
 
       - name: Stage OTA manifests
-        if: ${{ !inputs.artifact_only }}
+        if: ${{ !inputs.artifact_only && !(github.event_name == 'workflow_dispatch' && inputs.arm64_only) && env.USED_TEMP_SIGNING != 'true' }}
         run: cp app/build/outputs/ota/*.json dist/
+
+      - name: Generate release notes
+        if: ${{ !inputs.artifact_only }}
+        env:
+          RELEASE_NOTES: ${{ inputs.release_notes }}
+          RELEASE_SHA: ${{ github.sha }}
+          RELEASE_REPO: ${{ github.repository }}
+          RELEASE_BRANCH: ${{ github.ref_name }}
+        run: |
+          python3 - <<'PY'
+          import hashlib, os
+          from pathlib import Path
+
+          dist = Path("dist")
+          notes = os.environ.get("RELEASE_NOTES", "").strip()
+          sha = os.environ["RELEASE_SHA"]
+          repo = os.environ["RELEASE_REPO"]
+          branch = os.environ["RELEASE_BRANCH"]
+          ver_name = os.environ.get("TV_VERSION_NAME", "")
+          ver_code = os.environ.get("TV_VERSION_CODE", "")
+          temp_sign = os.environ.get("USED_TEMP_SIGNING") == "true"
+
+          desc_map = {
+              "leanback-arm64_v8a.apk": ("`com.fongmi.android.tv`", "TV 标准版（ARM64）"),
+              "leanback-armeabi_v7a.apk": ("`com.fongmi.android.tv`", "TV 标准版（ARMv7）"),
+              "leanback-arm64_v8a-coexist.apk": ("`com.wobuhui666.android.tv`", "TV 共存版（ARM64，可与 FongMi/TV 共存）"),
+              "leanback-armeabi_v7a-coexist.apk": ("`com.wobuhui666.android.tv`", "TV 共存版（ARMv7，可与 FongMi/TV 共存）"),
+              "mobile-arm64_v8a.apk": ("`com.fongmi.android.tv`", "手机标准版（ARM64）"),
+              "mobile-armeabi_v7a.apk": ("`com.fongmi.android.tv`", "手机标准版（ARMv7）"),
+              "lan-sync-relay.zip": ("Windows 中继服务", "纯 Python 3.10+ 局域网增量历史同步中继与 NSSM 安装脚本"),
+          }
+
+          lines = []
+          if notes:
+              lines.append(notes)
+              lines.append("")
+          lines.append(f"- Source: [`{sha[:7]}`](https://github.com/{repo}/commit/{sha}) (`{branch}`)")
+          if ver_name and ver_code:
+              lines.append(f"- Version: `{ver_name}` (`versionCode: {ver_code}`)")
+          lines.append("")
+          lines.append("| 文件 | 包名 / 用途 | 大小 | SHA-256 |")
+          lines.append("| --- | --- | --- | --- |")
+          for p in sorted(dist.iterdir()):
+              if not p.is_file() or p.suffix == ".json":
+                  continue
+              size_mb = f"{p.stat().st_size / (1024 * 1024):.1f} MiB" if p.stat().st_size >= 1024 * 1024 else f"{p.stat().st_size / 1024:.1f} KiB"
+              digest = hashlib.sha256(p.read_bytes()).hexdigest()
+              pkg, role = desc_map.get(p.name, ("-", p.name))
+              lines.append(f"| `{p.name}` | {pkg} · {role} | {size_mb} | `{digest}` |")
+          lines.append("")
+          lines.append("## 局域网增量历史同步快速上手")
+          lines.append("")
+          lines.append("1. **Windows 24/7 主机**：解压 `lan-sync-relay.zip`，以管理员身份在 PowerShell 进入解压目录执行 `.\\install-nssm.ps1`，记下控制台输出的自动生成共享密码（持久化于数据目录 `token.txt`）。")
+          lines.append("2. **TV 与手机端**：进入 **设置 → 局域网增量同步**，开启开关并填入共享密码（可点击“扫描局域网”自动填入中继地址），点击 **立即同步** 即可。")
+          lines.append(f"3. 详细说明见 [docs/lan-history-sync.md](https://github.com/{repo}/blob/{branch}/docs/lan-history-sync.md)。")
+          if temp_sign:
+              lines.append("")
+              lines.append("> **签名提示**：本次构建使用临时签名证书（可直接安装使用，但不发布 OTA 清单）。如需后续无缝覆盖升级，请在仓库 **Settings → Secrets and variables → Actions** 配置 `KEYSTORE_BASE64`、`KEY_ALIAS`、`STORE_PASSWORD`（及可选 `KEY_PASSWORD`）后重新触发发版。")
+
+          Path(os.environ["RUNNER_TEMP"], "release-body.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+          PY
 
       - name: Upload APK artifacts
         uses: actions/upload-artifact@v4
@@ -247,20 +372,7 @@ jobs:
           make_latest: false
           prerelease: ${{ github.ref != 'refs/heads/ui/apple-tv-redesign' }}
           fail_on_unmatched_files: true
-          body: |
-            ${{ inputs.release_notes }}
-
-            Source: [${{ github.sha }}](https://github.com/${{ github.repository }}/commit/${{ github.sha }})
-            Branch: `${{ github.ref_name }}`
-
-            Android TV & Mobile APKs (ARM64 / ARMv7) and Windows LAN History Sync Relay.
-
-            | 文件 | 包名 / 用途 | 说明 |
-            | --- | --- | --- |
-            | `leanback-<abi>.apk` | `com.fongmi.android.tv` | TV 标准版，与 FongMi/TV 同包名但签名不同，无法直接覆盖安装；可覆盖升级本仓库相同签名旧版，支持应用内更新。 |
-            | `leanback-<abi>-coexist.apk` | `com.wobuhui666.android.tv` | TV 共存版，可与 FongMi/TV 同时安装，数据彼此独立，支持应用内更新（读取 `leanback-coexist.json`）。 |
-            | `mobile-<abi>.apk` | `com.fongmi.android.tv` | 手机标准版，与 TV 端共享同一套局域网增量历史同步协议，支持应用内更新（读取 `mobile.json`）。 |
-            | `lan-sync-relay.zip` | Windows 中继服务 | 纯 Python 3.10+ 标准库局域网增量历史同步中继与 NSSM 常驻服务安装脚本。 |
+          body_path: ${{ runner.temp }}/release-body.md
           files: |
             dist/*
         env:
