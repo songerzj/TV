@@ -27,6 +27,7 @@ import androidx.viewbinding.ViewBinding;
 
 import com.fongmi.android.tv.R;
 import com.fongmi.android.tv.player.PlayerManager;
+import com.fongmi.android.tv.player.media.PlaySpec;
 import com.fongmi.android.tv.setting.PlayerSetting;
 import com.fongmi.android.tv.ui.activity.PlaybackActivity;
 import com.google.common.util.concurrent.Futures;
@@ -298,6 +299,30 @@ public class PlaybackOwnershipAndroidTest {
         });
     }
 
+    @Test public void shouldBindSeekViewOnPrepareAndResetOnNewPlaybackIntent() throws Exception {
+        Harness harness = harnessWithController();
+        main(() -> {
+            harness.activity.started(true);
+            harness.activity.playbackKey = "site@@@vod-new@@@1";
+            PlaybackService.PlayerCallback callback = field(harness.activity, PlaybackActivity.class, "mPlayerCallback");
+            MediaController controller = field(harness.activity, PlaybackActivity.class, "mController");
+
+            assertNull(field(harness.activity.seek, PlayerSeekView.class, "player"));
+
+            set(harness.manager, PlayerManager.class, "spec", PlaySpec.from("site@@@vod-new@@@1", "https://example.com/new", null, null));
+            callback.onPrepare();
+            assertSame(controller, field(harness.activity.seek, PlayerSeekView.class, "player"));
+
+            harness.activity.playbackKey = "site@@@vod-next@@@1";
+            invoke(harness.activity, "preparePlaybackIntent");
+            assertNull(field(harness.activity.seek, PlayerSeekView.class, "player"));
+
+            set(harness.manager, PlayerManager.class, "spec", PlaySpec.from("site@@@vod-next@@@1", "https://example.com/next", null, null));
+            callback.onPrepare();
+            assertSame(controller, field(harness.activity.seek, PlayerSeekView.class, "player"));
+        });
+    }
+
     private Harness harnessWithController() throws Exception {
         AtomicReference<Harness> reference = new AtomicReference<>();
         main(() -> {
@@ -390,6 +415,7 @@ public class PlaybackOwnershipAndroidTest {
         final PlayerView view;
         final PlayerSeekView seek;
         private FixtureLifecycle lifecycle;
+        String playbackKey;
         int ends;
         int screenUpdates;
         VideoSize lastSize;
@@ -423,7 +449,7 @@ public class PlaybackOwnershipAndroidTest {
         @Override protected PlayerView getPlayerView() { return view; }
         @Override protected PlayerSeekView getSeekView() { return seek; }
         @Override protected PlaybackService.NavigationCallback getNavigationCallback() { return null; }
-        @Override protected String getPlaybackKey() { return null; }
+        @Override protected String getPlaybackKey() { return playbackKey; }
         @Override protected void onPlaybackEnded() { ends++; }
         @Override protected void onSizeChanged(VideoSize size) { lastSize = size; }
         @Override protected void updatePlaybackScreen(Player current) { screenUpdates++; }

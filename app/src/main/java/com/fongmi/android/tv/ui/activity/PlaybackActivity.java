@@ -116,6 +116,7 @@ public abstract class PlaybackActivity extends BaseActivity implements MediaCont
         mService.replaceBinding(bindingCallback);
         playbackReplaced = true;
         updatePlaybackScreen(null);
+        syncSeekView();
         reclaimRequested = true;
         pendingResume = null;
         updateNavigationKey();
@@ -403,9 +404,8 @@ public abstract class PlaybackActivity extends BaseActivity implements MediaCont
         try {
             if (mControllerFuture != future || isFinishing() || isDestroyed()) return;
             mController = future.get();
-            if (isNativePlaybackCurrent()) getSeekView().setPlayer(mController);
+            syncSeekView();
             mController.addListener(this);
-            updateKeyIncrement();
             activateService();
         } catch (Exception ignored) {
         }
@@ -455,8 +455,17 @@ public abstract class PlaybackActivity extends BaseActivity implements MediaCont
     protected void onScrubbingChanged(boolean scrubbing) {
     }
 
+    private void syncSeekView() {
+        getSeekView().setPlayer(shouldBindSeekView() ? mController : null);
+        updateKeyIncrement();
+    }
+
+    private boolean shouldBindSeekView() {
+        return isNativePlaybackCurrent() && mController != null;
+    }
+
     private void updateKeyIncrement() {
-        long durationMs = mController == null ? C.TIME_UNSET : mController.getDuration();
+        long durationMs = shouldBindSeekView() ? mController.getDuration() : C.TIME_UNSET;
         long incrementMs = getKeyTimeIncrementMs(durationMs);
         TimeBar timeBar = getSeekView().getTimeBar();
         timeBar.setKeyTimeIncrement(incrementMs);
@@ -464,7 +473,7 @@ public abstract class PlaybackActivity extends BaseActivity implements MediaCont
     }
 
     private boolean canSeek(long durationMs) {
-        return mController != null && durationMs > 0 && mController.isCommandAvailable(Player.COMMAND_SEEK_IN_CURRENT_MEDIA_ITEM);
+        return shouldBindSeekView() && durationMs > 0 && mController.isCommandAvailable(Player.COMMAND_SEEK_IN_CURRENT_MEDIA_ITEM);
     }
 
     private void showSeekPreview(long positionMs) {
@@ -523,7 +532,7 @@ public abstract class PlaybackActivity extends BaseActivity implements MediaCont
         pendingResume = null;
         onPlaybackOwnershipLost();
         detachSurface("bindingReplaced");
-        getSeekView().setPlayer(null);
+        syncSeekView();
         if (!isInPictureInPictureMode()) return;
         detach();
         finish();
@@ -557,7 +566,7 @@ public abstract class PlaybackActivity extends BaseActivity implements MediaCont
 
     private void syncPlaybackState() {
         if (!isNativePlaybackCurrent() || mController == null) return;
-        getSeekView().setPlayer(mController);
+        syncSeekView();
         attachSurface("syncPlaybackState");
         Player current = player().getPlayer();
         onPlaybackStateChanged(current.getPlaybackState());
@@ -737,6 +746,7 @@ public abstract class PlaybackActivity extends BaseActivity implements MediaCont
                 reclaimRequested = false;
                 playbackEndHandled = false;
                 pendingResume = null;
+                syncSeekView();
                 attachSurface("onPrepare");
                 onVideoSizeChanged(player().getPlayer().getVideoSize());
                 PlaybackActivity.this.onPrepare();
