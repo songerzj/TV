@@ -1,4 +1,4 @@
-name: Build TV release
+name: Build TV & Mobile release
 
 on:
   push:
@@ -101,10 +101,10 @@ jobs:
           ASSRT_API_TOKEN: ${{ secrets.ASSRT_API_TOKEN }}
           TMDB_LOGO_SIZE: ${{ vars.TMDB_LOGO_SIZE }}
         run: |
-          test -n "$KEYSTORE_BASE64"
-          test -n "$KEY_ALIAS"
-          test -n "$STORE_PASSWORD"
-          test -n "$KEY_PASSWORD"
+          if [ -z "$KEYSTORE_BASE64" ] || [ -z "$KEY_ALIAS" ] || [ -z "$STORE_PASSWORD" ] || [ -z "$KEY_PASSWORD" ]; then
+            echo "::error::Missing Android signing secrets. Configure KEYSTORE_BASE64, KEY_ALIAS, STORE_PASSWORD (and optional KEY_PASSWORD) in Settings -> Secrets and variables -> Actions." >&2
+            exit 1
+          fi
           echo "$KEYSTORE_BASE64" | base64 --decode > release.jks
           {
             echo "storeFile=../release.jks"
@@ -123,9 +123,14 @@ jobs:
       - name: Build release APKs
         env:
           MEDIA3_SOURCE_DIR: ${{ github.workspace }}/.media3
-        run: ./gradlew -I "$RUNNER_TEMP/tv-sdk-compat.init.gradle" assembleLeanbackArm64_v8aRelease assembleLeanbackArmeabi_v7aRelease --no-daemon --build-cache --max-workers=2
+          TV_OTA_REPOSITORY: ${{ github.repository }}
+        run: |
+          ./gradlew -I "$RUNNER_TEMP/tv-sdk-compat.init.gradle" \
+            assembleLeanbackArm64_v8aRelease assembleLeanbackArmeabi_v7aRelease \
+            assembleMobileArm64_v8aRelease assembleMobileArmeabi_v7aRelease \
+            --no-daemon --build-cache --max-workers=2
 
-      - name: Validate APKs and generate OTA manifest
+      - name: Validate APKs and generate OTA manifests
         env:
           RELEASE_NOTES: ${{ inputs.release_notes }}
           RELEASE_REPOSITORY: ${{ github.repository }}
@@ -142,15 +147,28 @@ jobs:
             --mode leanback \
             --desc="$RELEASE_NOTES" \
             --output app/build/outputs/ota/leanback.json
+          python3 tools/ota-release.py manifest \
+            --apk-root app/build/outputs/apk \
+            --repository "$RELEASE_REPOSITORY" \
+            --tag "$RELEASE_TAG" \
+            --mode mobile \
+            --desc="$RELEASE_NOTES" \
+            --output app/build/outputs/ota/mobile.json
 
       - name: Stage default APKs
         run: |
           mkdir -p dist
-          cp app/build/outputs/apk/*/release/leanback-*.apk dist/
+          count=0
+          for apk in app/build/outputs/apk/*/release/leanback-*.apk app/build/outputs/apk/*/release/mobile-*.apk; do
+            cp "$apk" dist/
+            count=$((count + 1))
+          done
+          test "$count" -eq 4
 
       - name: Build coexist APKs
         env:
           MEDIA3_SOURCE_DIR: ${{ github.workspace }}/.media3
+          TV_OTA_REPOSITORY: ${{ github.repository }}
         run: ./gradlew -I "$RUNNER_TEMP/tv-sdk-compat.init.gradle" -PtvApplicationId=com.wobuhui666.android.tv assembleLeanbackArm64_v8aRelease assembleLeanbackArmeabi_v7aRelease --no-daemon --build-cache --max-workers=2
 
       - name: Stage coexist APKs
@@ -181,6 +199,32 @@ jobs:
             --desc="$RELEASE_NOTES" \
             --output app/build/outputs/ota/leanback-coexist.json
 
+      - name: Package Windows LAN sync relay
+        run: |
+          python3 -W error -m unittest discover -s tools/lan-sync-relay -v
+          python3 - <<'PY'
+          from pathlib import Path
+          import zipfile
+
+          src = Path("tools/lan-sync-relay")
+          files = [
+              "lan_sync_relay.py",
+              "relay_server.py",
+              "relay_store.py",
+              "install-nssm.ps1",
+              "uninstall-nssm.ps1",
+              "README.md",
+          ]
+          out = Path("dist/lan-sync-relay.zip")
+          out.parent.mkdir(parents=True, exist_ok=True)
+          with zipfile.ZipFile(out, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+              for name in files:
+                  zf.write(src / name, arcname=f"lan-sync-relay/{name}")
+          with zipfile.ZipFile(out, "r") as zf:
+              assert zf.testzip() is None
+              assert len(zf.namelist()) == len(files)
+          PY
+
       - name: Stage OTA manifests
         if: ${{ !inputs.artifact_only }}
         run: cp app/build/outputs/ota/*.json dist/
@@ -209,12 +253,14 @@ jobs:
             Source: [${{ github.sha }}](https://github.com/${{ github.repository }}/commit/${{ github.sha }})
             Branch: `${{ github.ref_name }}`
 
-            Android TV APKs for ARM64 and ARMv7. Choose the ABI supported by your Android system.
+            Android TV & Mobile APKs (ARM64 / ARMv7) and Windows LAN History Sync Relay.
 
-            | 文件 | 包名 | 说明 |
+            | 文件 | 包名 / 用途 | 说明 |
             | --- | --- | --- |
-            | `leanback-<abi>.apk` | `com.fongmi.android.tv` | 标准版，与 FongMi/TV 同包名，但签名不同，无法覆盖安装；可覆盖升级本项目相同签名的旧版，支持应用内更新。 |
-            | `leanback-<abi>-coexist.apk` | `com.wobuhui666.android.tv` | 共存版，可与 FongMi/TV 同时安装，桌面名不变；数据彼此独立，支持应用内更新（读取 `leanback-coexist.json`）。 |
+            | `leanback-<abi>.apk` | `com.fongmi.android.tv` | TV 标准版，与 FongMi/TV 同包名但签名不同，无法直接覆盖安装；可覆盖升级本仓库相同签名旧版，支持应用内更新。 |
+            | `leanback-<abi>-coexist.apk` | `com.wobuhui666.android.tv` | TV 共存版，可与 FongMi/TV 同时安装，数据彼此独立，支持应用内更新（读取 `leanback-coexist.json`）。 |
+            | `mobile-<abi>.apk` | `com.fongmi.android.tv` | 手机标准版，与 TV 端共享同一套局域网增量历史同步协议，支持应用内更新（读取 `mobile.json`）。 |
+            | `lan-sync-relay.zip` | Windows 中继服务 | 纯 Python 3.10+ 标准库局域网增量历史同步中继与 NSSM 常驻服务安装脚本。 |
           files: |
             dist/*
         env:

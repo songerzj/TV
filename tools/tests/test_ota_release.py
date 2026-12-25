@@ -165,6 +165,26 @@ class ManifestTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "plain filename"):
             self.manifest()
 
+    def test_allows_fork_repository_and_mobile_mode(self):
+        for abi, native in OTA.ABIS.items():
+            folder = self.root / "mobile" / abi / "release"
+            folder.mkdir(parents=True)
+            apk = folder / f"mobile-{abi}.apk"
+            self.write_apk(apk, native)
+            metadata = {
+                "version": 3,
+                "applicationId": OTA.PACKAGE_NAME,
+                "elements": [{"versionCode": 214_537_600, "versionName": "5.8.7+20261007.120000", "outputFile": apk.name}],
+            }
+            (folder / "output-metadata.json").write_text(json.dumps(metadata))
+        result = OTA.build_manifest(self.root, "songerzj/TV", "build-37500000000-1", mode="mobile", desc="局域网同步")
+        self.assertEqual("mobile", result["mode"])
+        for abi in OTA.ABIS:
+            self.assertEqual(
+                f"https://github.com/songerzj/TV/releases/download/build-37500000000-1/mobile-{abi}.apk",
+                result["assets"][abi]["url"],
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -50,9 +50,12 @@ def verify_apk(apk, android_abi):
     return {"size": apk.stat().st_size, "sha256": digest.hexdigest()}
 
 
+ALLOWED_REPOSITORIES = frozenset({"wobuhui666/TV", "songerzj/TV"})
+
+
 def build_manifest(apk_root, repository, tag, mode="leanback", desc="", coexist=False):
-    if repository != "wobuhui666/TV":
-        raise ValueError("OTA releases must belong to wobuhui666/TV")
+    if repository not in ALLOWED_REPOSITORIES:
+        raise ValueError(f"OTA releases must belong to an allowed repository: {sorted(ALLOWED_REPOSITORIES)}")
     if not re.fullmatch(r"build-[1-9][0-9]*(?:-[1-9][0-9]*)?", tag):
         raise ValueError("Expected a build-<run_id>-<run_attempt> release tag")
     if mode not in ("leanback", "mobile"):

@@ -1,5 +1,7 @@
 package com.fongmi.android.tv.update;
 
+import com.fongmi.android.tv.BuildConfig;
+
 import java.net.URI;
 import java.net.URISyntaxException;
 import java.util.ArrayList;
@@ -10,12 +12,26 @@ import java.util.Set;
 /** Ordered download routes; the original GitHub URL is always the final fallback. */
 public final class UpdateSources {
 
-    private static final String RELEASES = "https://github.com/wobuhui666/TV/releases/";
-    private static final String POLICY = "https://raw.githubusercontent.com/wobuhui666/TV/ui/apple-tv-redesign/ota/policy.json";
+    private static final String REPOSITORY = normalizeRepository(BuildConfig.OTA_REPOSITORY);
+    private static final String RELEASES = "https://github.com/" + REPOSITORY + "/releases/";
+    private static final String POLICY = "https://raw.githubusercontent.com/" + REPOSITORY + "/ui/apple-tv-redesign/ota/policy.json";
     /** Package of the edition that installs side by side with FongMi/TV; it has its own OTA manifest and APKs. */
     public static final String COEXIST_PACKAGE = "com.wobuhui666.android.tv";
 
     private UpdateSources() {
+    }
+
+    public static String repository() {
+        return REPOSITORY;
+    }
+
+    static String normalizeRepository(String value) {
+        if (value == null) throw new IllegalArgumentException("Missing OTA repository");
+        String trimmed = value.trim();
+        if (!trimmed.matches("[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*") || trimmed.contains("..")) {
+            throw new IllegalArgumentException("Invalid OTA repository");
+        }
+        return trimmed;
     }
 
     public static List<String> manifests(String mode) {

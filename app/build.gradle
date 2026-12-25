@@ -35,6 +35,10 @@ if (!(tvApplicationId ==~ /[a-zA-Z][a-zA-Z0-9_]*(\.[a-zA-Z][a-zA-Z0-9_]*)+/)) {
     throw new GradleException("Invalid tvApplicationId: ${tvApplicationId}")
 }
 def tvCoexist = tvApplicationId != tvDefaultApplicationId
+def tvOtaRepository = (project.findProperty('tvOtaRepository') ?: System.getenv('TV_OTA_REPOSITORY') ?: 'wobuhui666/TV').toString().trim()
+if (!(tvOtaRepository ==~ /[A-Za-z0-9][A-Za-z0-9._-]*\/[A-Za-z0-9][A-Za-z0-9._-]*/) || tvOtaRepository.contains('..')) {
+    throw new GradleException("Invalid tvOtaRepository: ${tvOtaRepository}")
+}
 
 def cmgArchive = rootProject.file('third_party/cmg/cmg-native.zip')
 def cmgProvenance = rootProject.file('third_party/cmg/provenance.json')
@@ -76,6 +80,7 @@ android {
         buildConfigField "String", "TRAKT_CLIENT_ID", buildConfigString(localOrEnv('traktClientId', 'TRAKT_CLIENT_ID'))
         buildConfigField "String", "ASSRT_API_TOKEN", buildConfigString(localOrEnv('assrtApiToken', 'ASSRT_API_TOKEN'))
         buildConfigField "String", "TMDB_LOGO_SIZE", buildConfigString(localOrEnv('tmdbLogoSize', 'TMDB_LOGO_SIZE') ?: 'w500')
+        buildConfigField "String", "OTA_REPOSITORY", buildConfigString(tvOtaRepository)
         javaCompileOptions {
             annotationProcessorOptions {
                 arguments = ["room.schemaLocation": "$projectDir/schemas".toString(), "eventBusIndex": "com.fongmi.android.tv.event.EventIndex"]

@@ -54,4 +54,13 @@ public class UpdateSourcesTest {
             assertThrows(IllegalArgumentException.class, () -> UpdateSources.mirrors(url));
         }
     }
+
+    @Test
+    public void validatesOtaRepositoryIdentifier() {
+        assertEquals("wobuhui666/TV", UpdateSources.normalizeRepository("wobuhui666/TV"));
+        assertEquals("songerzj/TV", UpdateSources.normalizeRepository(" songerzj/TV "));
+        for (String bad : new String[]{null, "", "TV", "a/b/c", "../TV", "songerzj/..", "songerzj/TV?x=1", "https://github.com/songerzj/TV"}) {
+            assertThrows(IllegalArgumentException.class, () -> UpdateSources.normalizeRepository(bad));
+        }
+    }
 }
