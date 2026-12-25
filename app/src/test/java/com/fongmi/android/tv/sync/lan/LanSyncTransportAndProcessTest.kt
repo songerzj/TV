@@ -79,15 +79,16 @@ class LanSyncTransportAndProcessTest {
             )
 
             val transport = LanSyncTransport()
+            val lanOnlyTransport = LanSyncTransport(allowWan = false)
 
             for (badUrl in listOf(
                 "",
                 "   ",
-                "http://8.8.8.8:9979",
-                "http://localhost:9979",
-                "https://192.168.1.10:9979",
+                "ftp://192.168.1.10:9979",
+                "http://0.0.0.0:9979",
+                "http://[::]:9979",
                 "http://user:pass@192.168.1.10:9979",
-                "http://192.168.1.10:9979/extra",
+                "http://192.168.1.10:9979/../extra",
                 "http://192.168.1.10:9979?a=1",
                 "http://192.168.1.10:9979#frag"
             )) {
@@ -95,6 +96,19 @@ class LanSyncTransportAndProcessTest {
                     transport.info(badUrl)
                 }
                 assertEquals(badUrl, "INVALID_TARGET_URL", invalid.code)
+            }
+
+            for (nonLanUrl in listOf(
+                "http://8.8.8.8:9979",
+                "http://localhost:9979",
+                "https://192.168.1.10:9979",
+                "http://[240e:3b4:1234::1]:9979",
+                "http://192.168.1.10:9979/extra"
+            )) {
+                val invalid = assertThrows(nonLanUrl, LanSyncCoordinator.Failure::class.java) {
+                    lanOnlyTransport.info(nonLanUrl)
+                }
+                assertEquals(nonLanUrl, "INVALID_TARGET_URL", invalid.code)
             }
 
             val redirectErr = assertThrows(LanSyncCoordinator.Failure::class.java) {
@@ -880,12 +894,12 @@ class LanSyncTransportAndProcessTest {
                     socketFactory = {
                         object : DatagramSocket(0, InetAddress.getByName("127.0.0.1")) {
                             override fun send(p: DatagramPacket) {
-                                started.countDown()
                             }
 
                             override fun setSoTimeout(timeout: Int) {
                                 observedTimeouts.add(timeout)
                                 super.setSoTimeout(timeout)
+                                started.countDown()
                             }
                         }
                     }
@@ -981,4 +995,99 @@ class LanSyncTransportAndProcessTest {
             else -> throw AssertionError("Unexpected session access: ${invoked.name}")
         }
     } as IHTTPSession
+
+    @Test
+    fun transportSendsInfoTokenPreservesBasePathMaps429AndSupportsIpv6Loopback() {
+        val server = MockWebServer()
+        server.start(InetAddress.getByName("127.0.0.1"), 0)
+        try {
+            val baseWithPrefix = "http://127.0.0.1:${server.port}/tv-sync"
+            val infoJson = LanSyncProtocol.NodeInfo(
+                protocol = LanSyncProtocol.PROTOCOL,
+                nodeId = "relay-wan",
+                role = LanSyncCoordinator.ROLE_RELAY,
+                name = "Home-Relay",
+                deviceType = "relay",
+                epoch = "e1",
+                latestSeq = 0L,
+                authRequired = true,
+                groupHash = LanSyncProtocol.groupHash(testToken)
+            ).encode()
+            val pageJson = LanSyncProtocol.ChangesPage(
+                protocol = LanSyncProtocol.PROTOCOL,
+                nodeId = "relay-wan",
+                epoch = "e1",
+                latestSeq = 0L,
+                nextSeq = 0L,
+                hasMore = false,
+                changes = emptyList()
+            ).encode()
+            val pushJson = LanSyncProtocol.PushResponse(
+                protocol = LanSyncProtocol.PROTOCOL,
+                nodeId = "relay-wan",
+                epoch = "e1",
+                accepted = 0,
+                ignored = 0,
+                latestSeq = 0L
+            ).encode()
+
+            server.enqueue(MockResponse().setResponseCode(200).setBody(infoJson))
+            server.enqueue(MockResponse().setResponseCode(200).setBody(pageJson))
+            server.enqueue(MockResponse().setResponseCode(200).setBody(pushJson))
+            server.enqueue(MockResponse().setResponseCode(429).setHeader("Retry-After", "30").setBody("{\"error\":\"TOO_MANY_REQUESTS\"}"))
+
+            val transport = LanSyncTransport()
+
+            val info = transport.info(baseWithPrefix, testToken)
+            assertEquals("relay-wan", info.nodeId)
+            val infoReq = server.takeRequest(2, TimeUnit.SECONDS)
+            assertEquals("/tv-sync/lan-sync/v1/info", infoReq?.path)
+            assertEquals(testToken, infoReq?.getHeader(LanSyncProtocol.HEADER_TOKEN))
+
+            transport.pull(baseWithPrefix, 0L, 50, testToken)
+            val pullReq = server.takeRequest(2, TimeUnit.SECONDS)
+            assertEquals("/tv-sync/lan-sync/v1/history/changes?since=0&limit=50", pullReq?.path)
+
+            transport.push(baseWithPrefix, LanSyncProtocol.PushRequest(LanSyncProtocol.PROTOCOL, "phone-1", emptyList()), testToken)
+            val pushReq = server.takeRequest(2, TimeUnit.SECONDS)
+            assertEquals("/tv-sync/lan-sync/v1/history/changes", pushReq?.path)
+
+            val rateLimited = assertThrows(LanSyncCoordinator.Failure::class.java) {
+                transport.info(baseWithPrefix, testToken)
+            }
+            assertEquals(LanSyncCoordinator.CODE_RATE_LIMITED, rateLimited.code)
+        } finally {
+            server.shutdown()
+        }
+
+        // Verify IPv6 literal transport [::1] when host supports IPv6 loopback.
+        val ipv6Server = MockWebServer()
+        val startedV6 = try {
+            ipv6Server.start(InetAddress.getByName("::1"), 0)
+            true
+        } catch (_: Exception) {
+            false
+        }
+        if (startedV6) {
+            try {
+                val infoJson = LanSyncProtocol.NodeInfo(
+                    protocol = LanSyncProtocol.PROTOCOL,
+                    nodeId = "relay-v6",
+                    role = LanSyncCoordinator.ROLE_RELAY,
+                    name = "Home-V6",
+                    deviceType = "relay",
+                    epoch = "e1",
+                    latestSeq = 0L,
+                    authRequired = true,
+                    groupHash = LanSyncProtocol.groupHash(testToken)
+                ).encode()
+                ipv6Server.enqueue(MockResponse().setResponseCode(200).setBody(infoJson))
+                val info = LanSyncTransport().info("http://[::1]:${ipv6Server.port}", testToken)
+                assertEquals("relay-v6", info.nodeId)
+                assertEquals(testToken, ipv6Server.takeRequest(2, TimeUnit.SECONDS)?.getHeader(LanSyncProtocol.HEADER_TOKEN))
+            } finally {
+                ipv6Server.shutdown()
+            }
+        }
+    }
 }

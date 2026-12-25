@@ -29,25 +29,44 @@ def _env_int(name: str, default: int) -> int:
         raise ValueError(f"Invalid integer for {name}: {raw!r}") from exc
 
 
+def _env_bool(name: str, default: bool) -> bool:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    lowered = raw.strip().lower()
+    if lowered in ("1", "true", "yes", "on"):
+        return True
+    if lowered in ("0", "false", "no", "off"):
+        return False
+    raise ValueError(f"Invalid boolean for {name}: {raw!r}")
+
+
 def _log(message: str) -> None:
     timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     print(f"[{timestamp}] {message}", flush=True)
+
+
+def _format_host_for_url(host: str) -> str:
+    if ":" in host and not (host.startswith("[") and host.endswith("]")):
+        return f"[{host}]"
+    return host
 
 
 def build_parser() -> argparse.ArgumentParser:
     default_data_dir = os.environ.get("TV_LAN_SYNC_DATA_DIR") or str(
         Path(__file__).resolve().parent / "data"
     )
-    default_host = os.environ.get("TV_LAN_SYNC_HOST") or "0.0.0.0"
+    default_host = os.environ.get("TV_LAN_SYNC_HOST") or ""
     default_name = os.environ.get("TV_LAN_SYNC_NAME") or socket.gethostname() or "TV-Relay"
+    default_allow_wan = _env_bool("TV_LAN_SYNC_ALLOW_WAN", True)
 
     parser = argparse.ArgumentParser(
-        description="24/7 LAN incremental playback history sync relay for TV (Python 3.10+ stdlib only).",
+        description="24/7 LAN & WAN/IPv6 incremental playback history sync relay for TV (Python 3.10+ stdlib only).",
     )
     parser.add_argument(
         "--host",
         default=default_host,
-        help="HTTP bind host (env: TV_LAN_SYNC_HOST, default: 0.0.0.0)",
+        help="HTTP bind host; omit for dual-stack IPv6+IPv4 '::' with IPv4 fallback (env: TV_LAN_SYNC_HOST)",
     )
     parser.add_argument(
         "--port",
@@ -59,7 +78,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--discover-port",
         type=int,
         default=_env_int("TV_LAN_SYNC_DISCOVER_PORT", DEFAULT_DISCOVERY_PORT),
-        help=f"UDP discovery listen port; 0 disables discovery (env: TV_LAN_SYNC_DISCOVER_PORT, default: {DEFAULT_DISCOVERY_PORT})",
+        help=f"LAN UDP discovery listen port; 0 disables discovery (env: TV_LAN_SYNC_DISCOVER_PORT, default: {DEFAULT_DISCOVERY_PORT})",
     )
     parser.add_argument(
         "--data-dir",
@@ -69,12 +88,36 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--name",
         default=default_name,
-        help="Display name announced to LAN clients (env: TV_LAN_SYNC_NAME, default: hostname)",
+        help="Display name announced to clients (env: TV_LAN_SYNC_NAME, default: hostname)",
     )
     parser.add_argument(
         "--token",
         default=os.environ.get("TV_LAN_SYNC_TOKEN"),
         help="Optional auth token override (env: TV_LAN_SYNC_TOKEN; defaults to <data-dir>/token.txt)",
+    )
+    wan_group = parser.add_mutually_exclusive_group()
+    wan_group.add_argument(
+        "--allow-wan",
+        dest="allow_wan",
+        action="store_true",
+        default=default_allow_wan,
+        help="Allow WAN / global IPv6 HTTP clients with mandatory token auth (default; env: TV_LAN_SYNC_ALLOW_WAN=1)",
+    )
+    wan_group.add_argument(
+        "--lan-only",
+        dest="allow_wan",
+        action="store_false",
+        help="Restrict HTTP endpoints strictly to local/private LAN peers (env: TV_LAN_SYNC_ALLOW_WAN=0)",
+    )
+    parser.add_argument(
+        "--tls-cert",
+        default=os.environ.get("TV_LAN_SYNC_TLS_CERT") or "",
+        help="Optional PEM certificate chain path to enable native HTTPS (env: TV_LAN_SYNC_TLS_CERT)",
+    )
+    parser.add_argument(
+        "--tls-key",
+        default=os.environ.get("TV_LAN_SYNC_TLS_KEY") or "",
+        help="Optional PEM private key path to enable native HTTPS (env: TV_LAN_SYNC_TLS_KEY)",
     )
     parser.add_argument(
         "--show-token",
@@ -82,6 +125,62 @@ def build_parser() -> argparse.ArgumentParser:
         help="Print the active sync token and exit without starting the server",
     )
     return parser
+
+
+def _create_http_server(
+    requested_host: str,
+    port: int,
+    store: RelayStore,
+    name: str,
+    allow_wan: bool,
+    tls_cert: str | None,
+    tls_key: str | None,
+) -> tuple[RelayHttpServer, str]:
+    explicit_host = requested_host.strip()
+    if explicit_host:
+        bind_host = explicit_host
+        server = RelayHttpServer(
+            (bind_host, port),
+            store,
+            name=name,
+            log_fn=_log,
+            allow_wan=allow_wan,
+            tls_cert=tls_cert,
+            tls_key=tls_key,
+        )
+        return server, bind_host
+
+    if socket.has_ipv6:
+        try:
+            server = RelayHttpServer(
+                ("::", port),
+                store,
+                name=name,
+                log_fn=_log,
+                allow_wan=allow_wan,
+                tls_cert=tls_cert,
+                tls_key=tls_key,
+            )
+            return server, "::"
+        except (FileNotFoundError, PermissionError, ValueError):
+            raise
+        except OSError as exc:
+            import ssl
+
+            if isinstance(exc, ssl.SSLError):
+                raise
+            _log(f"Warning: IPv6 bind '::' failed ({exc}); falling back to IPv4 '0.0.0.0'")
+
+    server = RelayHttpServer(
+        ("0.0.0.0", port),
+        store,
+        name=name,
+        log_fn=_log,
+        allow_wan=allow_wan,
+        tls_cert=tls_cert,
+        tls_key=tls_key,
+    )
+    return server, "0.0.0.0"
 
 
 def format_startup_lines(
@@ -92,18 +191,34 @@ def format_startup_lines(
     discover_port: int,
     token_from_override: bool,
     requested_discover_port: int | None = None,
+    *,
+    allow_wan: bool = True,
+    tls_enabled: bool = False,
+    dual_stack: bool = False,
 ) -> list[str]:
+    scheme = "https" if tls_enabled else "http"
+    url_host = _format_host_for_url(host)
+    stack_note = " (dual-stack IPv4+IPv6)" if dual_stack else ""
     lines = [
-        f"TV LAN History Sync Relay starting (name={name}, nodeId={store.node_id}, epoch={store.epoch}, latestSeq={store.latest_seq})",
+        f"TV History Sync Relay starting (name={name}, nodeId={store.node_id}, epoch={store.epoch}, latestSeq={store.latest_seq})",
         f"Data directory: {store.data_dir}",
-        f"HTTP listening on http://{host}:{port}/lan-sync/v1",
+        f"{scheme.upper()} listening on {scheme}://{url_host}:{port}/lan-sync/v1{stack_note}",
     ]
-    if discover_port > 0:
-        lines.append(f"UDP discovery listening on :{discover_port}")
-    elif requested_discover_port is not None and requested_discover_port > 0:
-        lines.append(f"UDP discovery unavailable (failed to bind :{requested_discover_port}; HTTP-only)")
+    if allow_wan:
+        if tls_enabled:
+            lines.append("WAN access: enabled (TLS + mandatory token on all WAN endpoints + rate limit)")
+        else:
+            lines.append(
+                "WAN access: enabled (mandatory token on all WAN endpoints + rate limit; use --tls-cert/--tls-key or a HTTPS reverse proxy for encrypted WAN traffic)"
+            )
     else:
-        lines.append("UDP discovery disabled (--discover-port 0)")
+        lines.append("WAN access: disabled (--lan-only)")
+    if discover_port > 0:
+        lines.append(f"LAN UDP discovery listening on :{discover_port}")
+    elif requested_discover_port is not None and requested_discover_port > 0:
+        lines.append(f"LAN UDP discovery unavailable (failed to bind :{requested_discover_port}; HTTP-only)")
+    else:
+        lines.append("LAN UDP discovery disabled (--discover-port 0)")
     if token_from_override:
         lines.append(f"Auth token configured via CLI/env (groupHash={store.group_hash})")
     elif store.token_generated:
@@ -128,6 +243,12 @@ def main(argv: list[str] | None = None) -> int:
         print("Configuration error: --discover-port must be between 0 and 65535", file=sys.stderr, flush=True)
         return 2
 
+    tls_cert = args.tls_cert.strip() or None
+    tls_key = args.tls_key.strip() or None
+    if bool(tls_cert) != bool(tls_key):
+        print("Configuration error: --tls-cert and --tls-key must be provided together", file=sys.stderr, flush=True)
+        return 2
+
     token_override = args.token if args.token is not None and args.token != "" else None
     try:
         store = RelayStore(Path(args.data_dir), token_override=token_override)
@@ -142,19 +263,34 @@ def main(argv: list[str] | None = None) -> int:
             print(f"Token file: {store.token_path}", flush=True)
         return 0
 
-    server = RelayHttpServer((args.host, args.port), store, name=args.name, log_fn=_log)
+    try:
+        server, bound_host = _create_http_server(
+            requested_host=args.host,
+            port=args.port,
+            store=store,
+            name=args.name,
+            allow_wan=args.allow_wan,
+            tls_cert=tls_cert,
+            tls_key=tls_key,
+        )
+    except (OSError, ValueError) as exc:
+        print(f"Failed to start relay HTTP server: {exc}", file=sys.stderr, flush=True)
+        return 1
+
     actual_http_port = server.server_address[1]
     effective_name = server.relay_name
 
     udp: DiscoveryResponder | None = None
     actual_discover_port = 0
     if args.discover_port > 0:
+        # Keep LAN IPv4 UDP broadcast discovery working even when HTTP binds dual-stack '::'.
+        udp_bind_host = "0.0.0.0" if bound_host in ("", "::", "0.0.0.0") else bound_host
         udp = DiscoveryResponder(
             discover_port=args.discover_port,
             store=store,
             name=effective_name,
             http_port=actual_http_port,
-            bind_host=args.host if ":" in args.host else "0.0.0.0",
+            bind_host=udp_bind_host,
             log_fn=_log,
         )
         try:
@@ -167,11 +303,14 @@ def main(argv: list[str] | None = None) -> int:
     for line in format_startup_lines(
         store=store,
         name=effective_name,
-        host=args.host,
+        host=bound_host,
         port=actual_http_port,
         discover_port=actual_discover_port,
         token_from_override=token_override is not None,
         requested_discover_port=args.discover_port,
+        allow_wan=server.allow_wan,
+        tls_enabled=server.tls_enabled,
+        dual_stack=server.dual_stack,
     ):
         _log(line)
 
@@ -194,13 +333,13 @@ def main(argv: list[str] | None = None) -> int:
         while not stop_event.is_set() and http_thread.is_alive():
             stop_event.wait(timeout=0.5)
     finally:
-        _log("Shutting down TV LAN History Sync Relay...")
+        _log("Shutting down TV History Sync Relay...")
         if udp is not None:
             udp.stop()
         server.shutdown()
         server.server_close()
         http_thread.join(timeout=5.0)
-        _log("TV LAN History Sync Relay stopped.")
+        _log("TV History Sync Relay stopped.")
 
     return 0
 

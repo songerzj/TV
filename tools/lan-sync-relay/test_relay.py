@@ -541,8 +541,8 @@ class RelayTests(unittest.TestCase):
                 self.assertEqual(ctx_405.exception.code, 405)
                 ctx_405.exception.close()
 
-                # Non-LAN peer guard -> 403
-                with mock.patch("relay_server.is_local_peer", return_value=False):
+                # Non-LAN peer guard when --lan-only (allow_wan=False) -> 403
+                with mock.patch.object(srv, "allow_wan", False), mock.patch("relay_server.is_local_peer", return_value=False):
                     with self.assertRaises(urllib.error.HTTPError) as ctx_403:
                         urllib.request.urlopen(f"http://127.0.0.1:{port}/lan-sync/v1/info")
                     self.assertEqual(ctx_403.exception.code, 403)
@@ -748,8 +748,8 @@ class RelayTests(unittest.TestCase):
                     finally:
                         conn.close()
 
-                # Unrecognized verb from non-LAN peer MUST return JSON 403 with security headers
-                with mock.patch("relay_server.is_local_peer", return_value=False):
+                # Unrecognized verb from non-LAN peer in --lan-only mode MUST return JSON 403 with security headers
+                with mock.patch.object(srv, "allow_wan", False), mock.patch("relay_server.is_local_peer", return_value=False):
                     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=2.0)
                     try:
                         conn.request("TRACE", "/lan-sync/v1/info")
@@ -760,6 +760,20 @@ class RelayTests(unittest.TestCase):
                         self.assertEqual(resp.getheader("X-Content-Type-Options"), "nosniff")
                         self.assertIn("application/json", resp.getheader("Content-Type") or "")
                         self.assertEqual(json.loads(body.decode("utf-8"))["error"], "FORBIDDEN_NON_LAN")
+                    finally:
+                        conn.close()
+
+                # Unrecognized verb from non-LAN peer in WAN mode without token MUST return JSON 401
+                with mock.patch("relay_server.is_local_peer", return_value=False):
+                    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=2.0)
+                    try:
+                        conn.request("TRACE", "/lan-sync/v1/info")
+                        resp = conn.getresponse()
+                        body = resp.read()
+                        self.assertEqual(resp.status, 401)
+                        self.assertEqual(resp.getheader("Cache-Control"), "no-store")
+                        self.assertEqual(resp.getheader("X-Content-Type-Options"), "nosniff")
+                        self.assertEqual(json.loads(body.decode("utf-8"))["error"], "UNAUTHORIZED")
                     finally:
                         conn.close()
 
@@ -965,6 +979,257 @@ class RelayTests(unittest.TestCase):
                 srv.shutdown()
                 srv.server_close()
                 t.join(timeout=2.0)
+
+    def test_wan_mode_requires_auth_on_info_and_rate_limits_by_ip_and_ipv6_prefix(self):
+        import relay_server
+
+        # Verify AuthRateLimiter groups public IPv6 by /64, unwraps IPv4-mapped IPv6, and bounds memory.
+        limiter = relay_server.AuthRateLimiter(max_failures=3, window_seconds=60.0, max_keys=16)
+        self.assertEqual(relay_server._rate_limit_key("::ffff:203.0.113.5"), "203.0.113.5")
+        self.assertEqual(relay_server._rate_limit_key("240e:3b4:1234:5678::1"), "240e:3b4:1234:5678::/64")
+        self.assertEqual(relay_server._rate_limit_key("240e:3b4:1234:5678::abcd"), "240e:3b4:1234:5678::/64")
+        self.assertEqual(relay_server._rate_limit_key("fe80::1"), "fe80::1")
+
+        limiter.record_failure("240e:3b4:1234:5678::1", now=100.0)
+        limiter.record_failure("240e:3b4:1234:5678::2", now=105.0)
+        self.assertEqual(limiter.retry_after("240e:3b4:1234:5678::9", now=106.0), 0)
+        limiter.record_failure("240e:3b4:1234:5678::3", now=110.0)
+        self.assertGreater(limiter.retry_after("240e:3b4:1234:5678::99", now=115.0), 0)
+        # Separate /64 is unaffected.
+        self.assertEqual(limiter.retry_after("240e:3b4:1234:9999::1", now=115.0), 0)
+        # Window expiration unblocks cleanly.
+        self.assertEqual(limiter.retry_after("240e:3b4:1234:5678::1", now=161.0), 0)
+        # Bounded key map under flood.
+        for i in range(40):
+            limiter.record_failure(f"198.51.100.{i + 1}", now=200.0 + i)
+        self.assertLessEqual(len(limiter._failures), 16)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = RelayStore(Path(tmp), token_override="secret123456")
+            srv = RelayHttpServer(("127.0.0.1", 0), store, name="WAN-PC", auth_rate_limit=3, auth_rate_window=60.0)
+            port = srv.server_address[1]
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            try:
+                wan_ip = {"value": "240e:3b4:1234:5678::1"}
+                with mock.patch.object(
+                    relay_server.RelayRequestHandler, "_client_ip", lambda _self: wan_ip["value"]
+                ):
+                    # Unauthenticated WAN GET /info and unknown path -> 401 (no metadata or route leak)
+                    for path in ("/lan-sync/v1/info", "/lan-sync/v1/unknown"):
+                        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=2.0)
+                        try:
+                            conn.request("GET", path)
+                            resp = conn.getresponse()
+                            body = json.loads(resp.read().decode("utf-8"))
+                            self.assertEqual(resp.status, 401, path)
+                            self.assertEqual(body, {"error": "UNAUTHORIZED"})
+                            self.assertNotIn("groupHash", body)
+                            self.assertNotIn("nodeId", body)
+                        finally:
+                            conn.close()
+
+                    # Third failed auth from another host in the same /64 -> 401; fourth -> 429 TOO_MANY_REQUESTS
+                    wan_ip["value"] = "240e:3b4:1234:5678::2"
+                    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=2.0)
+                    try:
+                        conn.request("GET", "/lan-sync/v1/info", headers={"X-Lan-Sync-Token": "wrong"})
+                        resp = conn.getresponse()
+                        resp.read()
+                        self.assertEqual(resp.status, 401)
+                    finally:
+                        conn.close()
+
+                    wan_ip["value"] = "240e:3b4:1234:5678::99"
+                    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=2.0)
+                    try:
+                        conn.request("GET", "/lan-sync/v1/info", headers={"X-Lan-Sync-Token": "secret123456"})
+                        resp = conn.getresponse()
+                        body = json.loads(resp.read().decode("utf-8"))
+                        self.assertEqual(resp.status, 429)
+                        self.assertEqual(body["error"], "TOO_MANY_REQUESTS")
+                        self.assertGreaterEqual(int(resp.getheader("Retry-After") or "0"), 1)
+                    finally:
+                        conn.close()
+
+                    # A different WAN /64 with valid token succeeds on /info and /history/changes
+                    wan_ip["value"] = "240e:3b4:1234:9999::1"
+                    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=2.0)
+                    try:
+                        conn.request("GET", "/lan-sync/v1/info", headers={"X-Lan-Sync-Token": "secret123456"})
+                        resp = conn.getresponse()
+                        info = json.loads(resp.read().decode("utf-8"))
+                        self.assertEqual(resp.status, 200)
+                        self.assertEqual(info["name"], "WAN-PC")
+                        self.assertEqual(info["groupHash"], group_hash("secret123456"))
+                    finally:
+                        conn.close()
+
+                    push_body = json.dumps(
+                        {
+                            "protocol": 1,
+                            "fromNodeId": "phone-5g",
+                            "entries": [
+                                {
+                                    "kind": "history",
+                                    "scope": "a" * 64,
+                                    "key": "s@@@1",
+                                    "revision": 5000,
+                                    "device": "phone-5g",
+                                    "deleted": False,
+                                    "value": {"vodName": "WAN Show", "createTime": 5000, "position": 12000, "duration": 60000},
+                                }
+                            ],
+                        }
+                    ).encode("utf-8")
+                    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=2.0)
+                    try:
+                        conn.request(
+                            "POST",
+                            "/lan-sync/v1/history/changes",
+                            body=push_body,
+                            headers={"Content-Type": "application/json", "X-Lan-Sync-Token": "secret123456"},
+                        )
+                        resp = conn.getresponse()
+                        pushed = json.loads(resp.read().decode("utf-8"))
+                        self.assertEqual(resp.status, 200)
+                        self.assertEqual(pushed["accepted"], 1)
+                    finally:
+                        conn.close()
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                t.join(timeout=2.0)
+
+    def test_dual_stack_ipv6_and_optional_tls_and_cli_flags(self):
+        import lan_sync_relay
+        import shutil
+        import ssl
+
+        # CLI defaults & flags
+        with mock.patch.dict(os.environ, {}, clear=False):
+            for k in ("TV_LAN_SYNC_HOST", "TV_LAN_SYNC_ALLOW_WAN", "TV_LAN_SYNC_TLS_CERT", "TV_LAN_SYNC_TLS_KEY"):
+                os.environ.pop(k, None)
+            args_default = lan_sync_relay.build_parser().parse_args([])
+            self.assertEqual(args_default.host, "")
+            self.assertTrue(args_default.allow_wan)
+            args_lan = lan_sync_relay.build_parser().parse_args(["--lan-only"])
+            self.assertFalse(args_lan.allow_wan)
+
+        with mock.patch.dict(os.environ, {"TV_LAN_SYNC_ALLOW_WAN": "0"}, clear=False):
+            self.assertFalse(lan_sync_relay.build_parser().parse_args([]).allow_wan)
+            self.assertTrue(lan_sync_relay.build_parser().parse_args(["--allow-wan"]).allow_wan)
+
+        # Startup formatting brackets IPv6 hosts and shows scheme/dual-stack/WAN mode
+        with tempfile.TemporaryDirectory() as tmp:
+            store = RelayStore(Path(tmp), token_override="secret123456")
+            lines = lan_sync_relay.format_startup_lines(
+                store=store,
+                name="Home-V6",
+                host="::",
+                port=9979,
+                discover_port=9980,
+                token_from_override=False,
+                allow_wan=True,
+                tls_enabled=True,
+                dual_stack=True,
+            )
+            self.assertTrue(any("https://[::]:9979/lan-sync/v1 (dual-stack IPv4+IPv6)" in line for line in lines))
+            self.assertTrue(any("TLS + mandatory token" in line for line in lines))
+
+            # Half-configured TLS rejected by server and CLI
+            with self.assertRaisesRegex(ValueError, "TLS_CERT_AND_KEY_REQUIRED"):
+                RelayHttpServer(("127.0.0.1", 0), store, tls_cert="/tmp/only-cert.pem")
+            self.assertEqual(lan_sync_relay.main(["--data-dir", tmp, "--tls-cert", "/tmp/only-cert.pem"]), 2)
+
+        # Dual-stack IPv6 '::' serves both [::1] and 127.0.0.1 on the same port when supported by OS
+        if socket.has_ipv6:
+            with tempfile.TemporaryDirectory() as tmp:
+                store = RelayStore(Path(tmp), token_override="secret123456")
+                logs: list[str] = []
+                try:
+                    srv = RelayHttpServer(("::", 0), store, name="DualStack-PC", log_fn=logs.append)
+                except OSError:
+                    srv = None
+                if srv is not None:
+                    port = srv.server_address[1]
+                    t = threading.Thread(target=srv.serve_forever, daemon=True)
+                    t.start()
+                    try:
+                        conn6 = http.client.HTTPConnection("::1", port, timeout=2.0)
+                        try:
+                            conn6.request("GET", "/lan-sync/v1/info", headers={"X-Lan-Sync-Token": "secret123456"})
+                            resp6 = conn6.getresponse()
+                            info6 = json.loads(resp6.read().decode("utf-8"))
+                            self.assertEqual(resp6.status, 200)
+                            self.assertEqual(info6["name"], "DualStack-PC")
+                        finally:
+                            conn6.close()
+
+                        if srv.dual_stack:
+                            conn4 = http.client.HTTPConnection("127.0.0.1", port, timeout=2.0)
+                            try:
+                                conn4.request("GET", "/lan-sync/v1/info", headers={"X-Lan-Sync-Token": "secret123456"})
+                                resp4 = conn4.getresponse()
+                                info4 = json.loads(resp4.read().decode("utf-8"))
+                                self.assertEqual(resp4.status, 200)
+                                self.assertEqual(info4["name"], "DualStack-PC")
+                            finally:
+                                conn4.close()
+                            self.assertTrue(any("peer=127.0.0.1" in line for line in logs))
+                    finally:
+                        srv.shutdown()
+                        srv.server_close()
+                        t.join(timeout=2.0)
+
+        # Native optional TLS test (when openssl is available)
+        if shutil.which("openssl"):
+            with tempfile.TemporaryDirectory() as tmp:
+                cert_path = Path(tmp) / "cert.pem"
+                key_path = Path(tmp) / "key.pem"
+                subprocess.run(
+                    [
+                        "openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+                        "-keyout", str(key_path), "-out", str(cert_path),
+                        "-days", "1", "-subj", "/CN=localhost",
+                        "-addext", "subjectAltName=DNS:localhost,IP:127.0.0.1,IP:::1",
+                    ],
+                    check=True,
+                    capture_output=True,
+                )
+                store = RelayStore(Path(tmp) / "data", token_override="secret123456")
+                srv = RelayHttpServer(("127.0.0.1", 0), store, name="TLS-PC", tls_cert=cert_path, tls_key=key_path)
+                port = srv.server_address[1]
+                self.assertTrue(srv.tls_enabled)
+                t = threading.Thread(target=srv.serve_forever, daemon=True)
+                t.start()
+                try:
+                    # Plaintext garbage must fail TLS handshake cleanly without crashing the server.
+                    bad = socket.create_connection(("127.0.0.1", port), timeout=2.0)
+                    try:
+                        bad.sendall(b"GET /lan-sync/v1/info HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                        bad.settimeout(1.0)
+                        try:
+                            bad.recv(1024)
+                        except OSError:
+                            pass
+                    finally:
+                        bad.close()
+
+                    client_ctx = ssl.create_default_context(cafile=str(cert_path))
+                    conn = http.client.HTTPSConnection("127.0.0.1", port, timeout=2.0, context=client_ctx)
+                    try:
+                        conn.request("GET", "/lan-sync/v1/info", headers={"X-Lan-Sync-Token": "secret123456"})
+                        resp = conn.getresponse()
+                        info = json.loads(resp.read().decode("utf-8"))
+                        self.assertEqual(resp.status, 200)
+                        self.assertEqual(info["name"], "TLS-PC")
+                    finally:
+                        conn.close()
+                finally:
+                    srv.shutdown()
+                    srv.server_close()
+                    t.join(timeout=2.0)
 
 
 if __name__ == "__main__":

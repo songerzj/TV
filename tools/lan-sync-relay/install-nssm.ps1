@@ -1,12 +1,13 @@
 #Requires -Version 5.1
 <#
 .SYNOPSIS
-    Installs the TV LAN History Sync Relay as a 24/7 Windows service via NSSM.
+    Installs the TV History Sync Relay as a 24/7 Windows service via NSSM (LAN + WAN/IPv6).
 .DESCRIPTION
     Registers the pure-Python relay service (TVLanSyncRelay) with NSSM, enables
-    stdout/stderr log rotation, automatic startup, restart on failure, and adds
-    Windows Firewall inbound rules on the Private network profile for HTTP TCP
-    (default 9979) and UDP discovery (default 9980).
+    stdout/stderr log rotation, automatic startup, restart on failure, dual-stack
+    IPv4+IPv6 listening (::), optional native TLS (-TlsCert / -TlsKey), and adds
+    Windows Firewall inbound rules for TCP (default 9979, Any profile unless -LanOnly)
+    and LAN UDP discovery (default 9980, Private profile only).
 #>
 [CmdletBinding()]
 param(
@@ -15,11 +16,14 @@ param(
     [string]$NssmPath = "",
     [string]$DataDir = "",
     [string]$LogDir = "",
-    [string]$HostAddress = "0.0.0.0",
+    [string]$HostAddress = "::",
     [int]$Port = 9979,
     [int]$DiscoverPort = 9980,
     [string]$RelayName = $env:COMPUTERNAME,
     [string]$Token = "",
+    [string]$TlsCert = "",
+    [string]$TlsKey = "",
+    [switch]$LanOnly,
     [switch]$SkipFirewall
 )
 
@@ -154,6 +158,21 @@ if ($Port -lt 1 -or $Port -gt 65535) {
 if ($DiscoverPort -lt 0 -or $DiscoverPort -gt 65535) {
     throw "DiscoverPort must be between 0 and 65535."
 }
+$hasTlsCert = -not [string]::IsNullOrWhiteSpace($TlsCert)
+$hasTlsKey = -not [string]::IsNullOrWhiteSpace($TlsKey)
+if ($hasTlsCert -ne $hasTlsKey) {
+    throw "Both -TlsCert and -TlsKey must be specified together to enable native HTTPS."
+}
+if ($hasTlsCert) {
+    if (-not (Test-Path -LiteralPath $TlsCert -PathType Leaf)) {
+        throw "TLS certificate file not found: $TlsCert"
+    }
+    if (-not (Test-Path -LiteralPath $TlsKey -PathType Leaf)) {
+        throw "TLS private key file not found: $TlsKey"
+    }
+    $TlsCert = (Resolve-Path -LiteralPath $TlsCert).Path
+    $TlsKey = (Resolve-Path -LiteralPath $TlsKey).Path
+}
 
 if ([string]::IsNullOrWhiteSpace($DataDir)) {
     $baseData = if ($env:ProgramData) { $env:ProgramData } else { $PSScriptRoot }
@@ -196,26 +215,39 @@ if ($existing) {
 $stdoutLog = Join-Path $LogDir "relay-stdout.log"
 $stderrLog = Join-Path $LogDir "relay-stderr.log"
 
-$appParameters = @(
-    "-u"
-    (Format-Win32Arg $relayScript)
-    "--host"
-    (Format-Win32Arg $HostAddress)
-    "--port"
-    "$Port"
-    "--discover-port"
-    "$DiscoverPort"
-    "--data-dir"
-    (Format-Win32Arg $DataDir)
-    "--name"
-    (Format-Win32Arg $RelayName)
-) -join " "
+$paramList = New-Object System.Collections.Generic.List[string]
+$paramList.Add("-u")
+$paramList.Add((Format-Win32Arg $relayScript))
+if (-not [string]::IsNullOrWhiteSpace($HostAddress)) {
+    $paramList.Add("--host")
+    $paramList.Add((Format-Win32Arg $HostAddress))
+}
+$paramList.Add("--port")
+$paramList.Add("$Port")
+$paramList.Add("--discover-port")
+$paramList.Add("$DiscoverPort")
+$paramList.Add("--data-dir")
+$paramList.Add((Format-Win32Arg $DataDir))
+$paramList.Add("--name")
+$paramList.Add((Format-Win32Arg $RelayName))
+if ($LanOnly) {
+    $paramList.Add("--lan-only")
+} else {
+    $paramList.Add("--allow-wan")
+}
+if ($hasTlsCert) {
+    $paramList.Add("--tls-cert")
+    $paramList.Add((Format-Win32Arg $TlsCert))
+    $paramList.Add("--tls-key")
+    $paramList.Add((Format-Win32Arg $TlsKey))
+}
+$appParameters = $paramList -join " "
 
 Invoke-Nssm -Executable $resolvedNssm -Arguments @("install", $ServiceName, $resolvedPython)
 Invoke-Nssm -Executable $resolvedNssm -Arguments @("set", $ServiceName, "AppParameters", $appParameters)
 Invoke-Nssm -Executable $resolvedNssm -Arguments @("set", $ServiceName, "AppDirectory", $PSScriptRoot)
-Invoke-Nssm -Executable $resolvedNssm -Arguments @("set", $ServiceName, "DisplayName", "TV LAN History Sync Relay")
-Invoke-Nssm -Executable $resolvedNssm -Arguments @("set", $ServiceName, "Description", "24/7 LAN incremental playback history sync relay for TV")
+Invoke-Nssm -Executable $resolvedNssm -Arguments @("set", $ServiceName, "DisplayName", "TV History Sync Relay")
+Invoke-Nssm -Executable $resolvedNssm -Arguments @("set", $ServiceName, "Description", "24/7 LAN & WAN/IPv6 incremental playback history sync relay for TV")
 Invoke-Nssm -Executable $resolvedNssm -Arguments @("set", $ServiceName, "Start", "SERVICE_AUTO_START")
 Invoke-Nssm -Executable $resolvedNssm -Arguments @("set", $ServiceName, "AppStdout", $stdoutLog)
 Invoke-Nssm -Executable $resolvedNssm -Arguments @("set", $ServiceName, "AppStderr", $stderrLog)
@@ -237,12 +269,13 @@ if (-not $SkipFirewall) {
     Get-NetFirewallRule -DisplayName $tcpRuleName -ErrorAction SilentlyContinue | Remove-NetFirewallRule
     Get-NetFirewallRule -DisplayName $udpRuleName -ErrorAction SilentlyContinue | Remove-NetFirewallRule
 
+    $tcpProfile = if ($LanOnly) { "Private" } else { "Any" }
     New-NetFirewallRule `
         -DisplayName $tcpRuleName `
         -Direction Inbound `
         -Protocol TCP `
         -LocalPort $Port `
-        -Profile Private `
+        -Profile $tcpProfile `
         -Action Allow | Out-Null
 
     if ($DiscoverPort -gt 0) {
@@ -265,7 +298,9 @@ for ($i = 0; $i -lt 25; $i++) {
     Start-Sleep -Milliseconds 200
 }
 
+$scheme = if ($hasTlsCert) { "https" } else { "http" }
 $lanIps = @()
+$globalIpv6s = @()
 try {
     $lanIps = @(
         Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue |
@@ -276,20 +311,43 @@ try {
             } |
             Select-Object -ExpandProperty IPAddress -Unique
     )
+    $globalIpv6s = @(
+        Get-NetIPAddress -AddressFamily IPv6 -ErrorAction SilentlyContinue |
+            Where-Object {
+                $_.IPAddress -ne "::1" -and
+                $_.IPAddress -notlike "fe80:*" -and
+                $_.IPAddress -notlike "fc*" -and
+                $_.IPAddress -notlike "fd*" -and
+                $_.SuffixOrigin -ne "Random" -and
+                $_.PrefixOrigin -ne "WellKnown"
+            } |
+            Select-Object -ExpandProperty IPAddress -Unique
+    )
 } catch {
 }
 
 Write-Host ""
 Write-Host "Service '$ServiceName' installed and started."
 Write-Host "Python       : $resolvedPython"
+Write-Host "Bind / Mode  : ${HostAddress}:${Port} ($(if ($LanOnly) { 'LAN-only' } else { 'LAN + WAN/IPv6' }), $(if ($hasTlsCert) { 'HTTPS' } else { 'HTTP' }))"
 Write-Host "Data dir     : $DataDir"
 Write-Host "Token file   : $tokenFile"
 Write-Host "Logs         : $LogDir"
 if ($lanIps.Count -gt 0) {
-    Write-Host "LAN Relay URLs:"
+    Write-Host "LAN IPv4 Relay URLs:"
     foreach ($ip in $lanIps) {
-        Write-Host "  http://${ip}:$Port"
+        Write-Host "  ${scheme}://${ip}:$Port"
     }
+}
+if (-not $LanOnly -and $globalIpv6s.Count -gt 0) {
+    Write-Host "Global IPv6 Relay URLs (ensure router IPv6 firewall allows inbound TCP $Port):"
+    foreach ($ip6 in $globalIpv6s) {
+        Write-Host "  ${scheme}://[${ip6}]:$Port"
+    }
+}
+if (-not $LanOnly) {
+    Write-Host "DDNS Relay URL example:"
+    Write-Host "  ${scheme}://<your-ddns-domain>:$Port"
 }
 Write-Host ""
 Write-Host "Open the token file above (or run the command below) to read the sync password for your TV/phone:"

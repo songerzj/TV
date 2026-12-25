@@ -4,7 +4,7 @@
     <string name="lan_sync_title">區域網路歷史同步</string>
     <string name="lan_sync_enable">啟用區域網路增量歷史同步</string>
     <string name="lan_sync_allow_p2p">中繼不可用時允許 P2P 直連回退</string>
-    <string name="lan_sync_relay_url">中繼服務位址（選填，如 http://192.168.1.10:9979）</string>
+    <string name="lan_sync_relay_url">中繼服務位址（選填，支援區域網路/IPv6/DDNS，如 https://home.example.com:9979）</string>
     <string name="lan_sync_scan">掃描區域網路服務</string>
     <string name="lan_sync_scanning">正在掃描區域網路…</string>
     <string name="lan_sync_scan_title">發現的區域網路服務</string>
@@ -32,9 +32,10 @@
     <string name="lan_sync_enable_first">請先啟用區域網路增量歷史同步。</string>
     <string name="lan_sync_token_required">請填寫同步密碼。</string>
     <string name="lan_sync_invalid_token">同步密碼僅支援可列印 ASCII 字元。</string>
-    <string name="lan_sync_invalid_url">請輸入有效的區域網路 HTTP 中繼位址（如 http://192.168.1.10:9979）。</string>
+    <string name="lan_sync_invalid_url">請輸入有效的 HTTP/HTTPS 中繼位址（支援區域網路 IP、[IPv6] 或 DDNS 網域）。</string>
     <string name="lan_sync_auth_error">同步密碼與目標服務不一致，請檢查密碼。</string>
-    <string name="lan_sync_no_target">找不到可連線的區域網路中繼或直連裝置。</string>
+    <string name="lan_sync_rate_limited">密碼驗證失敗次數過多，中繼已暫時限流，請約 1 分鐘後重試。</string>
+    <string name="lan_sync_no_target">找不到可連線的中繼服務或區域網路直連裝置。</string>
     <string name="lan_sync_busy">已有同步工作正在執行。</string>
-    <string name="lan_sync_error">同步失敗，請檢查區域網路連線與設定。</string>
+    <string name="lan_sync_error">同步失敗，請檢查網路連線與中繼設定。</string>
 </resources>

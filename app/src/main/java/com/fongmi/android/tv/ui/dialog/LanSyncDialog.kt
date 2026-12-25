@@ -355,6 +355,7 @@ object LanSyncDialog {
     internal fun errorTextRes(code: String?): Int = when (code) {
         LanSyncCoordinator.CODE_AUTH_MISMATCH,
         LanSyncCoordinator.CODE_UNAUTHORIZED -> R.string.lan_sync_auth_error
+        LanSyncCoordinator.CODE_RATE_LIMITED -> R.string.lan_sync_rate_limited
         LanSyncCoordinator.CODE_NO_REACHABLE_TARGET -> R.string.lan_sync_no_target
         LanSyncManager.CODE_SYNC_BUSY -> R.string.lan_sync_busy
         LanSyncCoordinator.CODE_TOKEN_REQUIRED -> R.string.lan_sync_token_required

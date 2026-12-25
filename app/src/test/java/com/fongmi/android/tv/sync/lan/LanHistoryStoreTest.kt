@@ -29,13 +29,46 @@ class LanHistoryStoreTest {
     private val scopeB = SyncDocument.scope(0, "https://example.com/other.json")
 
     @Test
-    fun normalizeRelayUrlAcceptsLocalHttpAndRejectsPublicOrHttpsOrCreds() {
+    fun normalizeRelayUrlAcceptsLanWanIpv6DdnsHttpsAndRejectsInvalidInputs() {
         assertEquals("", LanSyncSettings.normalizeRelayUrl("   "))
         assertEquals("http://192.168.1.10:9979", LanSyncSettings.normalizeRelayUrl("192.168.1.10"))
         assertEquals("http://192.168.1.10:9981", LanSyncSettings.normalizeRelayUrl("http://192.168.1.10:9981/"))
-        assertThrows(IllegalArgumentException::class.java) { LanSyncSettings.normalizeRelayUrl("http://8.8.8.8:9979") }
-        assertThrows(IllegalArgumentException::class.java) { LanSyncSettings.normalizeRelayUrl("https://192.168.1.10:9979") }
+        assertEquals("http://8.8.8.8:9979", LanSyncSettings.normalizeRelayUrl("http://8.8.8.8:9979"))
+        assertEquals("https://192.168.1.10:9979", LanSyncSettings.normalizeRelayUrl("https://192.168.1.10:9979"))
+        assertEquals("http://home.ddns.example:9979", LanSyncSettings.normalizeRelayUrl("Home.DDNS.Example"))
+        assertEquals("http://home.ddns.example:19979", LanSyncSettings.normalizeRelayUrl("http://home.ddns.example:19979/"))
+        assertEquals("https://home.ddns.example", LanSyncSettings.normalizeRelayUrl("https://home.ddns.example"))
+        assertEquals("https://home.ddns.example", LanSyncSettings.normalizeRelayUrl("https://home.ddns.example:443/"))
+        assertEquals("https://home.ddns.example:9979", LanSyncSettings.normalizeRelayUrl("https://home.ddns.example:9979/"))
+        assertEquals("https://home.ddns.example/tv-sync", LanSyncSettings.normalizeRelayUrl("https://home.ddns.example/tv-sync/"))
+        assertEquals("http://home.ddns.example:9979", LanSyncSettings.normalizeRelayUrl("http://home.ddns.example:9979/lan-sync/v1/"))
+        assertEquals("https://home.ddns.example/tv-sync", LanSyncSettings.normalizeRelayUrl("https://home.ddns.example/tv-sync/lan-sync/v1"))
+        assertEquals("http://[240e:3b4:1234::1]:9979", LanSyncSettings.normalizeRelayUrl("[240E:3B4:1234::1]"))
+        assertEquals("https://[240e:3b4:1234::1]:9979", LanSyncSettings.normalizeRelayUrl("https://[240e:3b4:1234::1]:9979/"))
+        assertEquals("https://[240e:3b4:1234::1]", LanSyncSettings.normalizeRelayUrl("https://[240e:3b4:1234::1]"))
         assertThrows(IllegalArgumentException::class.java) { LanSyncSettings.normalizeRelayUrl("http://u:p@192.168.1.10:9979") }
+
+        // Local vs WAN classification
+        assertTrue(LanSyncSettings.isLocalRelayUrl("http://192.168.1.10:9979"))
+        assertTrue(LanSyncSettings.isLocalRelayUrl("http://[fd00::1]:9979"))
+        assertFalse(LanSyncSettings.isLocalRelayUrl("https://192.168.1.10:9979"))
+        assertFalse(LanSyncSettings.isLocalRelayUrl("http://home.ddns.example:9979"))
+        assertFalse(LanSyncSettings.isLocalRelayUrl("http://[240e:3b4:1234::1]:9979"))
+        assertFalse(LanSyncSettings.isLocalRelayUrl("http://8.8.8.8:9979"))
+
+        // Strict LAN-only P2P peer normalization still rejects WAN, domains, HTTPS, and base paths.
+        assertEquals("http://192.168.1.10:9979", LanSyncSettings.normalizeLanPeerUrl("192.168.1.10"))
+        for (nonLan in listOf(
+            "http://8.8.8.8:9979",
+            "https://192.168.1.10:9979",
+            "http://home.ddns.example:9979",
+            "http://[240e:3b4:1234::1]:9979",
+            "http://192.168.1.10:9979/tv-sync"
+        )) {
+            assertThrows(nonLan, IllegalArgumentException::class.java) {
+                LanSyncSettings.normalizeLanPeerUrl(nonLan)
+            }
+        }
     }
 
     @Test
@@ -56,22 +89,27 @@ class LanHistoryStoreTest {
             "http://",
             "ftp://192.168.1.10:9979",
             "ws://192.168.1.10:9979",
-            "http://localhost:9979",
-            "http://relay.local:9979",
             "http://0.0.0.0:9979",
+            "http://[::]:9979",
+            "http://[::ffff:0.0.0.0]:9979",
+            "http://999.1.1.1:9979",
+            "http://192.168.1:9979",
+            "http://home..example.com:9979",
+            "http://-bad.example.com:9979",
+            "http://home.example.com.:9979",
+            "http://[240e::1%25eth0]:9979",
             "http://192.168.1.10:0",
             "http://192.168.1.10:65536",
             "http://192.168.1.10:",
             "http://[::1]:",
-            "http://192.168.1.10:9979/lan-sync",
             "http://192.168.1.10:9979//",
+            "http://192.168.1.10:9979/../secret",
+            "http://192.168.1.10:9979/%2e%2e/secret",
             "http://192.168.1.10:9979?a=1",
             "http://192.168.1.10:9979?",
             "http://192.168.1.10:9979#frag",
             "http://192.168.1.10:9979#",
             "http://@192.168.1.10:9979",
-            "http://[2001:4860:4860::8888]:9979",
-            "http://[::ffff:8.8.8.8]:9979",
             "http://192.168.1.10\n:9979",
             "http://192.168.1.10:9979\u0000",
             "http://192.168.1.10 :9979"
@@ -95,9 +133,10 @@ class LanHistoryStoreTest {
         assertTrue(validAutoDiscover.isValid())
         assertNotEquals(validWithRelay.fingerprint(), validAutoDiscover.fingerprint())
 
+        assertTrue(LanSyncSettings.Options(true, "https://home.ddns.example:9979", "ab3k9xqp4mtz", true).isValid())
         assertFalse(LanSyncSettings.Options(false, "", "ab3k9xqp4mtz", true).isValid())
         assertFalse(LanSyncSettings.Options(true, "192.168.1.10", "   ", true).isValid())
-        assertFalse(LanSyncSettings.Options(true, "http://8.8.8.8:9979", "ab3k9xqp4mtz", true).isValid())
+        assertFalse(LanSyncSettings.Options(true, "ftp://home.ddns.example:9979", "ab3k9xqp4mtz", true).isValid())
     }
 
     @Test
@@ -120,7 +159,7 @@ class LanHistoryStoreTest {
 
         // Saving invalid relay URL throws INVALID_RELAY_URL
         val urlErr = assertThrows(IllegalArgumentException::class.java) {
-            LanSyncSettings.saveOptions(lanPrefs, LanSyncSettings.Options(true, "https://192.168.1.10:9979", "secret123", true))
+            LanSyncSettings.saveOptions(lanPrefs, LanSyncSettings.Options(true, "ftp://192.168.1.10:9979", "secret123", true))
         }
         assertEquals("INVALID_RELAY_URL", urlErr.message)
 
