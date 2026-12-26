@@ -25,12 +25,73 @@ function Test-IsAdministrator {
     return $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 }
 
+function Format-Win32Arg {
+    param([string]$Value)
+    $escaped = [Regex]::Replace($Value, '(\\*)"', '$1$1\"')
+    $escaped = [Regex]::Replace($escaped, '(\\+)$', '$1$1')
+    return "`"$escaped`""
+}
+
+function Invoke-ExternalCommand {
+    param(
+        [string]$Executable,
+        [string[]]$Arguments = @()
+    )
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $Executable
+    $psi.Arguments = ($Arguments | ForEach-Object { Format-Win32Arg $_ }) -join " "
+    $psi.UseShellExecute = $false
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.CreateNoWindow = $true
+    $process = [System.Diagnostics.Process]::Start($psi)
+    try {
+        $stderrTask = $process.StandardError.ReadToEndAsync()
+        $stdout = $process.StandardOutput.ReadToEnd()
+        $process.WaitForExit()
+        $stderr = $stderrTask.GetAwaiter().GetResult()
+        return [PSCustomObject]@{
+            ExitCode = $process.ExitCode
+            StdOut   = $stdout
+            StdErr   = $stderr
+        }
+    } finally {
+        $process.Dispose()
+    }
+}
+
+function Resolve-FullPath {
+    param([string]$PathValue)
+    $trimmed = $PathValue.Trim()
+    if ([System.IO.Path]::IsPathRooted($trimmed)) {
+        return [System.IO.Path]::GetFullPath($trimmed)
+    }
+    return [System.IO.Path]::GetFullPath((Join-Path (Get-Location).Path $trimmed))
+}
+
+function Wait-ServiceStopped {
+    param(
+        [string]$Name,
+        [int]$TimeoutSeconds = 15
+    )
+    $deadline = [DateTime]::UtcNow.AddSeconds($TimeoutSeconds)
+    while ([DateTime]::UtcNow -lt $deadline) {
+        $svc = Get-Service -Name $Name -ErrorAction SilentlyContinue
+        if (-not $svc -or $svc.Status -eq [System.ServiceProcess.ServiceControllerStatus]::Stopped) {
+            return $true
+        }
+        Start-Sleep -Milliseconds 250
+    }
+    $svc = Get-Service -Name $Name -ErrorAction SilentlyContinue
+    return (-not $svc -or $svc.Status -eq [System.ServiceProcess.ServiceControllerStatus]::Stopped)
+}
+
 function Resolve-NssmOptional {
     param([string]$Requested)
 
     $candidates = New-Object System.Collections.Generic.List[string]
     if (-not [string]::IsNullOrWhiteSpace($Requested)) {
-        $candidates.Add($Requested)
+        $candidates.Add((Resolve-FullPath $Requested))
     } else {
         $cmd = Get-Command nssm -ErrorAction SilentlyContinue
         if ($cmd) {
@@ -60,26 +121,34 @@ if ([string]::IsNullOrWhiteSpace($DataDir)) {
     $baseData = if ($env:ProgramData) { $env:ProgramData } else { $PSScriptRoot }
     $DataDir = Join-Path $baseData "TVLanSync"
 }
+$DataDir = Resolve-FullPath $DataDir
 
 $resolvedNssm = Resolve-NssmOptional -Requested $NssmPath
 $existing = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
 if ($existing) {
     if ($resolvedNssm) {
-        if ($existing.Status -ne "Stopped") {
-            & $resolvedNssm stop $ServiceName | Out-Null
-            Start-Sleep -Seconds 2
+        if ($existing.Status -ne [System.ServiceProcess.ServiceControllerStatus]::Stopped) {
+            $stopRes = Invoke-ExternalCommand -Executable $resolvedNssm -Arguments @("stop", $ServiceName)
+            if (-not (Wait-ServiceStopped -Name $ServiceName -TimeoutSeconds 15)) {
+                throw "Timed out waiting for service '$ServiceName' to stop (nssm stop exit $($stopRes.ExitCode))."
+            }
         }
-        & $resolvedNssm remove $ServiceName confirm
-        if ($LASTEXITCODE -ne 0) {
-            throw "Failed to remove service '$ServiceName' via NSSM (exit $LASTEXITCODE)."
+        $rmRes = Invoke-ExternalCommand -Executable $resolvedNssm -Arguments @("remove", $ServiceName, "confirm")
+        if ($rmRes.ExitCode -ne 0) {
+            $detail = if (-not [string]::IsNullOrWhiteSpace($rmRes.StdErr)) { $rmRes.StdErr.Trim() } else { $rmRes.StdOut.Trim() }
+            throw "Failed to remove service '$ServiceName' via NSSM (exit $($rmRes.ExitCode)): $detail"
         }
     } else {
-        if ($existing.Status -ne "Stopped") {
+        if ($existing.Status -ne [System.ServiceProcess.ServiceControllerStatus]::Stopped) {
             Stop-Service -Name $ServiceName -Force
+            if (-not (Wait-ServiceStopped -Name $ServiceName -TimeoutSeconds 15)) {
+                throw "Timed out waiting for service '$ServiceName' to stop."
+            }
         }
-        & sc.exe delete $ServiceName | Out-Null
-        if ($LASTEXITCODE -ne 0) {
-            throw "Failed to delete service '$ServiceName' via sc.exe (exit $LASTEXITCODE)."
+        $scRes = Invoke-ExternalCommand -Executable "sc.exe" -Arguments @("delete", $ServiceName)
+        if ($scRes.ExitCode -ne 0) {
+            $detail = if (-not [string]::IsNullOrWhiteSpace($scRes.StdErr)) { $scRes.StdErr.Trim() } else { $scRes.StdOut.Trim() }
+            throw "Failed to delete service '$ServiceName' via sc.exe (exit $($scRes.ExitCode)): $detail"
         }
     }
     Write-Host "Service '$ServiceName' removed."

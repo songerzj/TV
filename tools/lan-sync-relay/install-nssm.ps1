@@ -4,10 +4,12 @@
     Installs the TV History Sync Relay as a 24/7 Windows service via NSSM (LAN + WAN/IPv6).
 .DESCRIPTION
     Registers the pure-Python relay service (TVLanSyncRelay) with NSSM, enables
-    stdout/stderr log rotation, automatic startup, restart on failure, dual-stack
-    IPv4+IPv6 listening (::), optional native TLS (-TlsCert / -TlsKey), and adds
-    Windows Firewall inbound rules for TCP (default 9979, Any profile unless -LanOnly)
-    and LAN UDP discovery (default 9980, Private profile only).
+    stdout/stderr log rotation, UTF-8 process stdio, automatic startup, restart on
+    failure, automatic dual-stack IPv4+IPv6 listening (with IPv4 fallback), optional
+    native TLS (-TlsCert / -TlsKey), reverse-proxy support (-TrustProxy), strict auth
+    (-RequireAuthAll), NTFS ACL hardening on the data directory, and Windows Firewall
+    inbound rules for TCP (default 9979, Any profile unless -LanOnly) and LAN UDP
+    discovery (default 9980, Private profile only).
 #>
 [CmdletBinding()]
 param(
@@ -16,7 +18,8 @@ param(
     [string]$NssmPath = "",
     [string]$DataDir = "",
     [string]$LogDir = "",
-    [string]$HostAddress = "::",
+    [Alias("BindHost")]
+    [string]$HostAddress = "",
     [int]$Port = 9979,
     [int]$DiscoverPort = 9980,
     [string]$RelayName = $env:COMPUTERNAME,
@@ -24,6 +27,8 @@ param(
     [string]$TlsCert = "",
     [string]$TlsKey = "",
     [switch]$LanOnly,
+    [switch]$TrustProxy,
+    [switch]$RequireAuthAll,
     [switch]$SkipFirewall
 )
 
@@ -36,19 +41,66 @@ function Test-IsAdministrator {
     return $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 }
 
+function Format-Win32Arg {
+    param([string]$Value)
+    $escaped = [Regex]::Replace($Value, '(\\*)"', '$1$1\"')
+    $escaped = [Regex]::Replace($escaped, '(\\+)$', '$1$1')
+    return "`"$escaped`""
+}
+
+function Invoke-ExternalCommand {
+    param(
+        [string]$Executable,
+        [string[]]$Arguments = @()
+    )
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $Executable
+    $psi.Arguments = ($Arguments | ForEach-Object { Format-Win32Arg $_ }) -join " "
+    $psi.UseShellExecute = $false
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.CreateNoWindow = $true
+    $process = [System.Diagnostics.Process]::Start($psi)
+    try {
+        $stderrTask = $process.StandardError.ReadToEndAsync()
+        $stdout = $process.StandardOutput.ReadToEnd()
+        $process.WaitForExit()
+        $stderr = $stderrTask.GetAwaiter().GetResult()
+        return [PSCustomObject]@{
+            ExitCode = $process.ExitCode
+            StdOut   = $stdout
+            StdErr   = $stderr
+        }
+    } finally {
+        $process.Dispose()
+    }
+}
+
+function Resolve-FullPath {
+    param([string]$PathValue)
+    $trimmed = $PathValue.Trim()
+    if ([System.IO.Path]::IsPathRooted($trimmed)) {
+        return [System.IO.Path]::GetFullPath($trimmed)
+    }
+    return [System.IO.Path]::GetFullPath((Join-Path (Get-Location).Path $trimmed))
+}
+
 function Resolve-PythonExecutable {
     param([string]$Requested)
 
     $candidates = New-Object System.Collections.Generic.List[string]
     if (-not [string]::IsNullOrWhiteSpace($Requested)) {
-        $candidates.Add($Requested)
+        $candidates.Add((Resolve-FullPath $Requested))
     } else {
         $pyLauncher = Get-Command py -ErrorAction SilentlyContinue
         if ($pyLauncher) {
             try {
-                $detected = & $pyLauncher.Source -3 -c "import sys; print(sys.executable)" 2>$null
-                if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace($detected)) {
-                    $candidates.Add($detected.Trim())
+                $probe = Invoke-ExternalCommand -Executable $pyLauncher.Source -Arguments @("-3", "-c", "import sys; print(sys.executable)")
+                if ($probe.ExitCode -eq 0 -and -not [string]::IsNullOrWhiteSpace($probe.StdOut)) {
+                    $firstLine = ($probe.StdOut -split "(`r`n|`n|`r)")[0].Trim()
+                    if (-not [string]::IsNullOrWhiteSpace($firstLine)) {
+                        $candidates.Add($firstLine)
+                    }
                 }
             } catch {
             }
@@ -67,9 +119,12 @@ function Resolve-PythonExecutable {
         if (-not (Test-Path -LiteralPath $candidate -PathType Leaf)) {
             continue
         }
-        & $candidate -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)" 2>$null
-        if ($LASTEXITCODE -eq 0) {
-            return (Resolve-Path -LiteralPath $candidate).Path
+        try {
+            $verCheck = Invoke-ExternalCommand -Executable $candidate -Arguments @("-c", "import sys; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)")
+            if ($verCheck.ExitCode -eq 0) {
+                return (Resolve-Path -LiteralPath $candidate).Path
+            }
+        } catch {
         }
     }
 
@@ -81,7 +136,7 @@ function Resolve-NssmExecutable {
 
     $candidates = New-Object System.Collections.Generic.List[string]
     if (-not [string]::IsNullOrWhiteSpace($Requested)) {
-        $candidates.Add($Requested)
+        $candidates.Add((Resolve-FullPath $Requested))
     } else {
         $cmd = Get-Command nssm -ErrorAction SilentlyContinue
         if ($cmd) {
@@ -104,26 +159,66 @@ function Resolve-NssmExecutable {
     throw "nssm.exe was not found. Install NSSM (e.g. 'winget install NSSM.NSSM' or from https://nssm.cc/) or pass -NssmPath <path\to\nssm.exe>."
 }
 
-function Format-Win32Arg {
-    param([string]$Value)
-    $escaped = [Regex]::Replace($Value, '(\\*)"', '$1$1\"')
-    $escaped = [Regex]::Replace($escaped, '(\\+)$', '$1$1')
-    return "`"$escaped`""
-}
-
 function Invoke-Nssm {
     param(
         [string]$Executable,
         [string[]]$Arguments
     )
-    $psi = New-Object System.Diagnostics.ProcessStartInfo
-    $psi.FileName = $Executable
-    $psi.Arguments = ($Arguments | ForEach-Object { Format-Win32Arg $_ }) -join " "
-    $psi.UseShellExecute = $false
-    $process = [System.Diagnostics.Process]::Start($psi)
-    $process.WaitForExit()
-    if ($process.ExitCode -ne 0) {
-        throw "NSSM command failed (exit $($process.ExitCode)): nssm $($Arguments -join ' ')"
+    $res = Invoke-ExternalCommand -Executable $Executable -Arguments $Arguments
+    if ($res.ExitCode -ne 0) {
+        $detail = if (-not [string]::IsNullOrWhiteSpace($res.StdErr)) {
+            $res.StdErr.Trim()
+        } elseif (-not [string]::IsNullOrWhiteSpace($res.StdOut)) {
+            $res.StdOut.Trim()
+        } else {
+            ""
+        }
+        if ($detail) {
+            throw "NSSM command failed (exit $($res.ExitCode)): nssm $($Arguments -join ' ') -- $detail"
+        }
+        throw "NSSM command failed (exit $($res.ExitCode)): nssm $($Arguments -join ' ')"
+    }
+}
+
+function Wait-ServiceStopped {
+    param(
+        [string]$Name,
+        [int]$TimeoutSeconds = 15
+    )
+    $deadline = [DateTime]::UtcNow.AddSeconds($TimeoutSeconds)
+    while ([DateTime]::UtcNow -lt $deadline) {
+        $svc = Get-Service -Name $Name -ErrorAction SilentlyContinue
+        if (-not $svc -or $svc.Status -eq [System.ServiceProcess.ServiceControllerStatus]::Stopped) {
+            return $true
+        }
+        Start-Sleep -Milliseconds 250
+    }
+    $svc = Get-Service -Name $Name -ErrorAction SilentlyContinue
+    return (-not $svc -or $svc.Status -eq [System.ServiceProcess.ServiceControllerStatus]::Stopped)
+}
+
+function Protect-DataDirectoryAcl {
+    param([string]$DirectoryPath)
+    $icacls = Get-Command icacls.exe -ErrorAction SilentlyContinue
+    if (-not $icacls) {
+        Write-Warning "icacls.exe not found; skipping NTFS ACL hardening for '$DirectoryPath'."
+        return
+    }
+    try {
+        # Remove inherited BUILTIN\Users read access and grant Full Control to SYSTEM and Administrators only.
+        $res = Invoke-ExternalCommand -Executable $icacls.Source -Arguments @(
+            $DirectoryPath,
+            "/inheritance:r",
+            "/grant:r", "*S-1-5-18:(OI)(CI)F",
+            "/grant:r", "*S-1-5-32-544:(OI)(CI)F",
+            "/remove:g", "*S-1-5-32-545"
+        )
+        if ($res.ExitCode -ne 0) {
+            $errDetail = if (-not [string]::IsNullOrWhiteSpace($res.StdErr)) { $res.StdErr.Trim() } else { $res.StdOut.Trim() }
+            Write-Warning "Failed to restrict NTFS ACLs on '$DirectoryPath' (icacls exit $($res.ExitCode)): $errDetail"
+        }
+    } catch {
+        Write-Warning "Failed to restrict NTFS ACLs on '$DirectoryPath': $($_.Exception.Message)"
     }
 }
 
@@ -158,6 +253,13 @@ if ($Port -lt 1 -or $Port -gt 65535) {
 if ($DiscoverPort -lt 0 -or $DiscoverPort -gt 65535) {
     throw "DiscoverPort must be between 0 and 65535."
 }
+if (-not [string]::IsNullOrEmpty($Token)) {
+    $trimmedToken = $Token.Trim()
+    if ([string]::IsNullOrEmpty($trimmedToken) -or $trimmedToken -notmatch '^[\x21-\x7E]+$') {
+        throw "Token must contain only printable ASCII characters with no whitespace or control characters (0x21-0x7E)."
+    }
+    $Token = $trimmedToken
+}
 $hasTlsCert = -not [string]::IsNullOrWhiteSpace($TlsCert)
 $hasTlsKey = -not [string]::IsNullOrWhiteSpace($TlsKey)
 if ($hasTlsCert -ne $hasTlsKey) {
@@ -178,9 +280,11 @@ if ([string]::IsNullOrWhiteSpace($DataDir)) {
     $baseData = if ($env:ProgramData) { $env:ProgramData } else { $PSScriptRoot }
     $DataDir = Join-Path $baseData "TVLanSync"
 }
+$DataDir = Resolve-FullPath $DataDir
 if ([string]::IsNullOrWhiteSpace($LogDir)) {
     $LogDir = Join-Path $DataDir "logs"
 }
+$LogDir = Resolve-FullPath $LogDir
 if ([string]::IsNullOrWhiteSpace($RelayName)) {
     $RelayName = "TV-Relay"
 }
@@ -194,20 +298,23 @@ $resolvedPython = Resolve-PythonExecutable -Requested $PythonPath
 $resolvedNssm = Resolve-NssmExecutable -Requested $NssmPath
 
 New-Item -ItemType Directory -Path $DataDir -Force | Out-Null
+Protect-DataDirectoryAcl -DirectoryPath $DataDir
 New-Item -ItemType Directory -Path $LogDir -Force | Out-Null
 
 $tokenFile = Join-Path $DataDir "token.txt"
-if (-not [string]::IsNullOrWhiteSpace($Token)) {
+if (-not [string]::IsNullOrEmpty($Token)) {
     # Persist explicit token to token.txt rather than putting secrets in process command-line args.
-    Write-Utf8NoBomAtomic -Path $tokenFile -Content ($Token.Trim() + "`n")
+    Write-Utf8NoBomAtomic -Path $tokenFile -Content ($Token + "`n")
 }
 
 $existing = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
 if ($existing) {
     Write-Host "Reinstalling existing service '$ServiceName'..."
-    if ($existing.Status -ne "Stopped") {
-        & $resolvedNssm stop $ServiceName | Out-Null
-        Start-Sleep -Seconds 2
+    if ($existing.Status -ne [System.ServiceProcess.ServiceControllerStatus]::Stopped) {
+        $stopRes = Invoke-ExternalCommand -Executable $resolvedNssm -Arguments @("stop", $ServiceName)
+        if (-not (Wait-ServiceStopped -Name $ServiceName -TimeoutSeconds 15)) {
+            throw "Timed out waiting for service '$ServiceName' to stop before reinstall (nssm stop exit $($stopRes.ExitCode))."
+        }
     }
     Invoke-Nssm -Executable $resolvedNssm -Arguments @("remove", $ServiceName, "confirm")
 }
@@ -218,9 +325,10 @@ $stderrLog = Join-Path $LogDir "relay-stderr.log"
 $paramList = New-Object System.Collections.Generic.List[string]
 $paramList.Add("-u")
 $paramList.Add((Format-Win32Arg $relayScript))
-if (-not [string]::IsNullOrWhiteSpace($HostAddress)) {
+$trimmedBindHost = $HostAddress.Trim()
+if (-not [string]::IsNullOrWhiteSpace($trimmedBindHost)) {
     $paramList.Add("--host")
-    $paramList.Add((Format-Win32Arg $HostAddress))
+    $paramList.Add((Format-Win32Arg $trimmedBindHost))
 }
 $paramList.Add("--port")
 $paramList.Add("$Port")
@@ -235,6 +343,12 @@ if ($LanOnly) {
 } else {
     $paramList.Add("--allow-wan")
 }
+if ($TrustProxy) {
+    $paramList.Add("--trust-proxy")
+}
+if ($RequireAuthAll) {
+    $paramList.Add("--require-auth-all")
+}
 if ($hasTlsCert) {
     $paramList.Add("--tls-cert")
     $paramList.Add((Format-Win32Arg $TlsCert))
@@ -246,6 +360,7 @@ $appParameters = $paramList -join " "
 Invoke-Nssm -Executable $resolvedNssm -Arguments @("install", $ServiceName, $resolvedPython)
 Invoke-Nssm -Executable $resolvedNssm -Arguments @("set", $ServiceName, "AppParameters", $appParameters)
 Invoke-Nssm -Executable $resolvedNssm -Arguments @("set", $ServiceName, "AppDirectory", $PSScriptRoot)
+Invoke-Nssm -Executable $resolvedNssm -Arguments @("set", $ServiceName, "AppEnvironmentExtra", "PYTHONUTF8=1", "PYTHONIOENCODING=utf-8:replace")
 Invoke-Nssm -Executable $resolvedNssm -Arguments @("set", $ServiceName, "DisplayName", "TV History Sync Relay")
 Invoke-Nssm -Executable $resolvedNssm -Arguments @("set", $ServiceName, "Description", "24/7 LAN & WAN/IPv6 incremental playback history sync relay for TV")
 Invoke-Nssm -Executable $resolvedNssm -Arguments @("set", $ServiceName, "Start", "SERVICE_AUTO_START")
@@ -314,6 +429,7 @@ try {
     $globalIpv6s = @(
         Get-NetIPAddress -AddressFamily IPv6 -ErrorAction SilentlyContinue |
             Where-Object {
+                $_.AddressState -eq "Preferred" -and
                 $_.IPAddress -ne "::1" -and
                 $_.IPAddress -notlike "fe80:*" -and
                 $_.IPAddress -notlike "fc*" -and
@@ -326,10 +442,27 @@ try {
 } catch {
 }
 
+$displayBind = if ([string]::IsNullOrWhiteSpace($trimmedBindHost)) {
+    "[::]:$Port (auto dual-stack, IPv4 fallback)"
+} elseif ($trimmedBindHost -match ":") {
+    "[${trimmedBindHost}]:$Port"
+} else {
+    "${trimmedBindHost}:$Port"
+}
+$modeParts = New-Object System.Collections.Generic.List[string]
+$modeParts.Add($(if ($LanOnly) { "LAN-only" } else { "LAN + WAN/IPv6" }))
+$modeParts.Add($(if ($hasTlsCert) { "HTTPS" } else { "HTTP" }))
+if ($TrustProxy) {
+    $modeParts.Add("trust-proxy")
+}
+if ($RequireAuthAll) {
+    $modeParts.Add("require-auth-all")
+}
+
 Write-Host ""
 Write-Host "Service '$ServiceName' installed and started."
 Write-Host "Python       : $resolvedPython"
-Write-Host "Bind / Mode  : ${HostAddress}:${Port} ($(if ($LanOnly) { 'LAN-only' } else { 'LAN + WAN/IPv6' }), $(if ($hasTlsCert) { 'HTTPS' } else { 'HTTP' }))"
+Write-Host "Bind / Mode  : $displayBind ($($modeParts -join ', '))"
 Write-Host "Data dir     : $DataDir"
 Write-Host "Token file   : $tokenFile"
 Write-Host "Logs         : $LogDir"

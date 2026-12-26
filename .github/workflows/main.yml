@@ -94,16 +94,66 @@ jobs:
             exit 1
           fi
           echo "$KEYSTORE_BASE64" | base64 --decode > release.jks
-          {
-            echo "storeFile=../release.jks"
-            echo "keyAlias=$KEY_ALIAS"
-            echo "keyPassword=$KEY_PASSWORD"
-            echo "storePassword=$STORE_PASSWORD"
-          } > local.properties
-          if [ -n "$TMDB_API_KEY" ]; then echo "tmdbApiKey=$TMDB_API_KEY" >> local.properties; fi
-          if [ -n "$TRAKT_CLIENT_ID" ]; then echo "traktClientId=$TRAKT_CLIENT_ID" >> local.properties; fi
-          if [ -n "$ASSRT_API_TOKEN" ]; then echo "assrtApiToken=$ASSRT_API_TOKEN" >> local.properties; fi
-          if [ -n "$TMDB_LOGO_SIZE" ]; then echo "tmdbLogoSize=$TMDB_LOGO_SIZE" >> local.properties; fi
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+
+          def escape_prop(value: str) -> str:
+              out = []
+              leading = True
+              for ch in value:
+                  if ch == "\\":
+                      out.append("\\\\")
+                      leading = False
+                  elif ch == "\t":
+                      out.append("\\t")
+                      leading = False
+                  elif ch == "\n":
+                      out.append("\\n")
+                      leading = False
+                  elif ch == "\r":
+                      out.append("\\r")
+                      leading = False
+                  elif ch == "\f":
+                      out.append("\\f")
+                      leading = False
+                  elif ch in ("=", ":", "#", "!"):
+                      out.append("\\" + ch)
+                      leading = False
+                  elif ch == " " and leading:
+                      out.append("\\ ")
+                  elif ord(ch) < 0x20 or ord(ch) > 0x7E:
+                      raw_u16 = ch.encode("utf-16-be")
+                      for i in range(0, len(raw_u16), 2):
+                          code_unit = int.from_bytes(raw_u16[i : i + 2], "big")
+                          out.append(f"\\u{code_unit:04x}")
+                      leading = False
+                  else:
+                      out.append(ch)
+                      leading = False
+              return "".join(out)
+
+          entries = [
+              ("storeFile", "../release.jks"),
+              ("keyAlias", os.environ["KEY_ALIAS"]),
+              ("keyPassword", os.environ["KEY_PASSWORD"]),
+              ("storePassword", os.environ["STORE_PASSWORD"]),
+          ]
+          for prop, env_name in (
+              ("tmdbApiKey", "TMDB_API_KEY"),
+              ("traktClientId", "TRAKT_CLIENT_ID"),
+              ("assrtApiToken", "ASSRT_API_TOKEN"),
+              ("tmdbLogoSize", "TMDB_LOGO_SIZE"),
+          ):
+              val = os.environ.get(env_name, "")
+              if val:
+                  entries.append((prop, val))
+
+          Path("local.properties").write_text(
+              "\n".join(f"{k}={escape_prop(v)}" for k, v in entries) + "\n",
+              encoding="ascii",
+          )
+          PY
 
       - name: Grant gradlew permission
         run: chmod +x ./gradlew
@@ -121,6 +171,8 @@ jobs:
           RELEASE_TAG: build-${{ github.run_id }}-${{ github.run_attempt }}
         run: |
           python3 -m unittest discover -s tools/tests -p 'test_ota_release.py'
+          APKSIGNER="$(find "${ANDROID_HOME}/build-tools" -name apksigner | sort -V | tail -n 1)"
+          test -x "$APKSIGNER"
           if [ -z "$RELEASE_NOTES" ]; then
             RELEASE_NOTES="$(git log -1 --pretty=%s)"
           fi
@@ -131,6 +183,12 @@ jobs:
             --mode leanback \
             --desc="$RELEASE_NOTES" \
             --output app/build/outputs/ota/leanback.json
+          verified_count=0
+          for apk in app/build/outputs/apk/*/release/leanback-*.apk; do
+            "$APKSIGNER" verify --verbose "$apk"
+            verified_count=$((verified_count + 1))
+          done
+          test "$verified_count" -eq 2
 
       - name: Upload APK artifacts
         uses: actions/upload-artifact@v4
@@ -149,7 +207,7 @@ jobs:
           target_commitish: ${{ github.sha }}
           draft: true
           make_latest: false
-          prerelease: ${{ github.ref != 'refs/heads/ui/apple-tv-redesign' }}
+          prerelease: true
           fail_on_unmatched_files: true
           body: |
             Source: [${{ github.sha }}](https://github.com/${{ github.repository }}/commit/${{ github.sha }})
@@ -167,8 +225,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_REPOSITORY: ${{ github.repository }}
           RELEASE_TAG: build-${{ github.run_id }}-${{ github.run_attempt }}
-          RELEASE_LATEST: ${{ github.ref == 'refs/heads/ui/apple-tv-redesign' }}
-          RELEASE_PRERELEASE: ${{ github.ref != 'refs/heads/ui/apple-tv-redesign' }}
         run: |
+          # Manual TV-only workflow omits mobile and coexist OTA manifests; never overwrite Latest.
           gh release edit "$RELEASE_TAG" --repo "$RELEASE_REPOSITORY" \
-            --draft=false --latest="$RELEASE_LATEST" --prerelease="$RELEASE_PRERELEASE"
+            --draft=false --latest=false --prerelease=true
