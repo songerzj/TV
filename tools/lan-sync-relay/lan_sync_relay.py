@@ -10,6 +10,7 @@ import socket
 import sys
 import threading
 
+import relay_server
 from relay_server import (
     DEFAULT_DISCOVERY_PORT,
     DEFAULT_HTTP_PORT,
@@ -17,6 +18,16 @@ from relay_server import (
     RelayHttpServer,
 )
 from relay_store import RelayStore
+
+
+def _configure_utf8_stdio() -> None:
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            try:
+                reconfigure(encoding="utf-8", errors="replace")
+            except (AttributeError, OSError, ValueError):
+                pass
 
 
 def _env_int(name: str, default: int) -> int:
@@ -59,6 +70,8 @@ def build_parser() -> argparse.ArgumentParser:
     default_host = os.environ.get("TV_LAN_SYNC_HOST") or ""
     default_name = os.environ.get("TV_LAN_SYNC_NAME") or socket.gethostname() or "TV-Relay"
     default_allow_wan = _env_bool("TV_LAN_SYNC_ALLOW_WAN", True)
+    default_trust_proxy = _env_bool("TV_LAN_SYNC_TRUST_PROXY", False)
+    default_require_auth_all = _env_bool("TV_LAN_SYNC_REQUIRE_AUTH_ALL", False)
 
     parser = argparse.ArgumentParser(
         description="24/7 LAN & WAN/IPv6 incremental playback history sync relay for TV (Python 3.10+ stdlib only).",
@@ -110,6 +123,18 @@ def build_parser() -> argparse.ArgumentParser:
         help="Restrict HTTP endpoints strictly to local/private LAN peers (env: TV_LAN_SYNC_ALLOW_WAN=0)",
     )
     parser.add_argument(
+        "--trust-proxy",
+        action="store_true",
+        default=default_trust_proxy,
+        help="Trust X-Forwarded-For / X-Real-IP / Forwarded headers from loopback reverse proxies for client IP & rate limiting (env: TV_LAN_SYNC_TRUST_PROXY)",
+    )
+    parser.add_argument(
+        "--require-auth-all",
+        action="store_true",
+        default=default_require_auth_all,
+        help="Require X-Lan-Sync-Token on all endpoints including /lan-sync/v1/info even from local LAN peers (env: TV_LAN_SYNC_REQUIRE_AUTH_ALL)",
+    )
+    parser.add_argument(
         "--tls-cert",
         default=os.environ.get("TV_LAN_SYNC_TLS_CERT") or "",
         help="Optional PEM certificate chain path to enable native HTTPS (env: TV_LAN_SYNC_TLS_CERT)",
@@ -135,6 +160,9 @@ def _create_http_server(
     allow_wan: bool,
     tls_cert: str | None,
     tls_key: str | None,
+    *,
+    trust_proxy: bool = False,
+    require_auth_all: bool = False,
 ) -> tuple[RelayHttpServer, str]:
     explicit_host = requested_host.strip()
     if explicit_host:
@@ -145,6 +173,8 @@ def _create_http_server(
             name=name,
             log_fn=_log,
             allow_wan=allow_wan,
+            trust_proxy=trust_proxy,
+            require_auth_all=require_auth_all,
             tls_cert=tls_cert,
             tls_key=tls_key,
         )
@@ -158,6 +188,8 @@ def _create_http_server(
                 name=name,
                 log_fn=_log,
                 allow_wan=allow_wan,
+                trust_proxy=trust_proxy,
+                require_auth_all=require_auth_all,
                 tls_cert=tls_cert,
                 tls_key=tls_key,
             )
@@ -177,6 +209,8 @@ def _create_http_server(
         name=name,
         log_fn=_log,
         allow_wan=allow_wan,
+        trust_proxy=trust_proxy,
+        require_auth_all=require_auth_all,
         tls_cert=tls_cert,
         tls_key=tls_key,
     )
@@ -195,6 +229,8 @@ def format_startup_lines(
     allow_wan: bool = True,
     tls_enabled: bool = False,
     dual_stack: bool = False,
+    trust_proxy: bool = False,
+    require_auth_all: bool = False,
 ) -> list[str]:
     scheme = "https" if tls_enabled else "http"
     url_host = _format_host_for_url(host)
@@ -213,6 +249,10 @@ def format_startup_lines(
             )
     else:
         lines.append("WAN access: disabled (--lan-only)")
+    if trust_proxy:
+        lines.append("Reverse proxy headers: trusted from loopback peers (--trust-proxy)")
+    if require_auth_all:
+        lines.append("Auth policy: mandatory token on all endpoints including local /info (--require-auth-all)")
     if discover_port > 0:
         lines.append(f"LAN UDP discovery listening on :{discover_port}")
     elif requested_discover_port is not None and requested_discover_port > 0:
@@ -229,6 +269,7 @@ def format_startup_lines(
 
 
 def main(argv: list[str] | None = None) -> int:
+    _configure_utf8_stdio()
     try:
         parser = build_parser()
         args = parser.parse_args(argv)
@@ -272,6 +313,8 @@ def main(argv: list[str] | None = None) -> int:
             allow_wan=args.allow_wan,
             tls_cert=tls_cert,
             tls_key=tls_key,
+            trust_proxy=args.trust_proxy,
+            require_auth_all=args.require_auth_all,
         )
     except (OSError, ValueError) as exc:
         print(f"Failed to start relay HTTP server: {exc}", file=sys.stderr, flush=True)
@@ -283,8 +326,12 @@ def main(argv: list[str] | None = None) -> int:
     udp: DiscoveryResponder | None = None
     actual_discover_port = 0
     if args.discover_port > 0:
-        # Keep LAN IPv4 UDP broadcast discovery working even when HTTP binds dual-stack '::'.
-        udp_bind_host = "0.0.0.0" if bound_host in ("", "::", "0.0.0.0") else bound_host
+        # Keep LAN IPv4 UDP broadcast discovery working even when HTTP binds dual-stack '::' (or ::0).
+        udp_bind_host = (
+            "0.0.0.0"
+            if (bound_host in ("", "0.0.0.0") or relay_server._is_unspecified_ipv6(bound_host))
+            else bound_host
+        )
         udp = DiscoveryResponder(
             discover_port=args.discover_port,
             store=store,
@@ -292,6 +339,7 @@ def main(argv: list[str] | None = None) -> int:
             http_port=actual_http_port,
             bind_host=udp_bind_host,
             log_fn=_log,
+            scheme="https" if server.tls_enabled else "http",
         )
         try:
             udp.start()
@@ -311,6 +359,8 @@ def main(argv: list[str] | None = None) -> int:
         allow_wan=server.allow_wan,
         tls_enabled=server.tls_enabled,
         dual_stack=server.dual_stack,
+        trust_proxy=server.trust_proxy,
+        require_auth_all=server.require_auth_all,
     ):
         _log(line)
 

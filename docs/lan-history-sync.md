@@ -28,11 +28,11 @@
 2. **公网 IPv6 + DDNS 接入步骤**：
    - 在路由器中放行发往该 Windows 主机公网 IPv6 地址的入站 `TCP 9979`（或自定义端口）。
    - 在 DDNS 客户端（如 ddns-go、Lucky 等）中将域名 `AAAA` 记录指向该 Windows 主机的非临时公网 IPv6 地址（`install-nssm.ps1` 安装完成后会直接打印检测到的候选 IPv6 地址）。
-   - **建议开启 HTTPS**：可直接传证书给中继启用原生 TLS 1.2+：
+   - **建议开启 HTTPS**：可直接传证书给中继启用原生 TLS 1.2+（磁盘证书续期更新后自动热重载，无需重启服务）：
      ```powershell
      .\install-nssm.ps1 -TlsCert "C:\certs\fullchain.pem" -TlsKey "C:\certs\privkey.pem"
      ```
-     也可在前端用 Lucky / Caddy / Nginx 终止 HTTPS 并反代到 `http://127.0.0.1:9979`（客户端支持 `https://` 与子路径前缀，如 `https://home.example.com:8443/tv-sync`）。
+     也可在前端用 Lucky / Caddy / Nginx 终止 HTTPS 并反代到 `http://127.0.0.1:9979`（安装时加 `-TrustProxy` 或命令行加 `--trust-proxy` 以识别真实客户端 IP 并按客户端独立限流；客户端支持 `https://` 与子路径前缀，如 `https://home.example.com:8443/tv-sync`）。
 
 3. 首次启动会自动生成 12 位随机同步密码并写入 `<数据目录>\token.txt`。查看当前密码与密码组摘要：
 
@@ -69,10 +69,10 @@ python lan_sync_relay.py --data-dir "C:\ProgramData\TVLanSync" --show-token
 ## 协议与安全边界
 
 - **外网全接口强鉴权 + 防爆破限速**：
-  - 局域网来源保留免鉴权 `GET /lan-sync/v1/info`（兼容扫描发现），`/history/changes` 强制校验 `X-Lan-Sync-Token`。
-  - 广域网来源（公网 IPv4 / 公网 IPv6）访问**所有路径**（包括 `GET /lan-sync/v1/info` 与未知路径）都强制要求有效 `X-Lan-Sync-Token`（常量时间校验，失败返回 `401`，不泄露主机名、`nodeId` 或 `groupHash`）。
-  - 按 IPv4 `/32` 或公网 IPv6 `/64` 前缀做滑动窗口防爆破限速（60 秒内连续失败 12 次返回 `429 Too Many Requests` 与 `Retry-After`）。
-  - 如不需要广域网访问，可在中继端加 `--lan-only`（或 NSSM 脚本加 `-LanOnly`），对所有非局域网来源直接返回 `403 Forbidden`。
+  - 局域网来源保留免鉴权 `GET /lan-sync/v1/info`（兼容扫描发现；如加 `--require-auth-all` / `-RequireAuthAll` 则局域网访问 `/info` 也强制要求密码），`/history/changes` 强制校验 `X-Lan-Sync-Token`。
+  - 广域网来源（公网 IPv4 / 公网 IPv6）访问**所有路径**（包括 `GET /lan-sync/v1/info` 与未知路径）都强制要求有效 `X-Lan-Sync-Token`（常量时间校验，失败返回 `401`，不泄露主机名、`nodeId` 或 `groupHash`）；来自回环地址且携带 `X-Forwarded-For` / `X-Real-IP` / `Forwarded` 的反代请求即使未开启 `--trust-proxy` 也会按外网鉴权，非回环来源的转发头始终被忽略。
+  - 按 IPv4 `/32` 或公网 IPv6 `/64` 前缀做滑动窗口防爆破限速（60 秒内连续失败 12 次返回 `429 Too Many Requests` 与 `Retry-After`）；通过本机反代暴露时请启用 `--trust-proxy`（`-TrustProxy`）以按真实来源 IP 独立限流。
+  - 如不需要广域网访问，可在中继端加 `--lan-only`（或 NSSM 脚本加 `-LanOnly`），对所有非局域网来源及反代外网请求直接返回 `403 Forbidden`。
 - **P2P 与 UDP 发现严格局域网限制**：Android 应用内置 P2P 服务端与中继 UDP 发现（`:9980`）始终强校验 `isLocalPeer`，绝不响应公网请求。
 - **客户端直连与超时**：Android 客户端对中继强制直连（绕过系统代理、禁用重定向），局域网中继使用 1.5s/4s 快速超时，公网/DDNS/IPv6/HTTPS 中继自动放宽为 6s/12s 超时。
 - **容量与落盘保护**：单次推送最多 500 条且 `Content-Length <= 1 MiB`，全量文档上限 8 MiB / 20,000 条记录；中继 `state.json`、`token.txt` 与客户端 `journal.json` 均原子替换落盘。同步密码独立存于本机 `lan-sync` 偏好中，不写入同步数据或普通备份。
