@@ -48,13 +48,18 @@ object LanSyncJournal {
         fun write(state: State)
     }
 
+    internal interface TransactionalStore : Store {
+        fun <T> runAtomic(block: () -> T): T
+    }
+
     class State(
         var epoch: String,
         var latestSeq: Long,
         var clock: Long,
         val changes: MutableMap<String, StoredChange>,
         val observed: MutableMap<String, String>,
-        val peers: MutableMap<String, PeerCursor>
+        val peers: MutableMap<String, PeerCursor>,
+        val pendingApply: MutableSet<String> = LinkedHashSet()
     ) {
         init {
             if (epoch.isEmpty() || epoch.length > MAX_ID_LENGTH) throw IllegalArgumentException("INVALID_EPOCH")
@@ -67,19 +72,25 @@ object LanSyncJournal {
             if (latestSeq < 0L) throw IllegalArgumentException("INVALID_SYNC_SEQ")
             if (clock < 0L || clock >= Long.MAX_VALUE) throw IllegalArgumentException("INVALID_SYNC_CLOCK")
             if (changes.size > LanSyncProtocol.MAX_RECORDS) throw IllegalArgumentException("SYNC_DOCUMENT_TOO_LARGE")
-            val text = serializeState(epoch, latestSeq, clock, changes, observed, peers)
+            val text = serializeState(epoch, latestSeq, clock, changes, observed, peers, pendingApply)
             if (text.toByteArray(Charsets.UTF_8).size > LanSyncProtocol.MAX_DOCUMENT_BYTES) {
                 throw IllegalArgumentException("SYNC_DOCUMENT_TOO_LARGE")
             }
             return text
         }
 
-        fun observeLocal(local: Map<String, LanHistoryEntry>, selfNodeId: String, now: Long): Int {
+        fun observeLocal(
+            local: Map<String, LanHistoryEntry>,
+            selfNodeId: String,
+            now: Long,
+            activeScopes: Set<String>? = null
+        ): Int {
             if (selfNodeId.isEmpty() || selfNodeId.length > MAX_ID_LENGTH) {
                 throw IllegalArgumentException("INVALID_NODE_ID")
             }
             val stagedChanges = LinkedHashMap(changes)
             val stagedObserved = LinkedHashMap(observed)
+            val stagedPendingApply = LinkedHashSet(pendingApply)
             var stagedSeq = latestSeq
             var stagedClock = clock
             var maxRevision = stagedChanges.values.maxOfOrNull { it.entry.revision } ?: 0L
@@ -102,6 +113,7 @@ object LanSyncJournal {
                     val updated = item.changed(revision, selfNodeId)
                     stagedSeq += 1L
                     stagedChanges[id] = StoredChange(stagedSeq, updated, selfNodeId)
+                    stagedPendingApply.remove(id)
                     stagedClock = maxOf(stagedClock, revision)
                     maxRevision = maxOf(maxRevision, revision)
                     mutated++
@@ -113,11 +125,13 @@ object LanSyncJournal {
             for (id in stagedObserved.keys.toList().sorted()) {
                 if (id !in localIds) {
                     val old = stagedChanges[id]
-                    if (old != null && !old.entry.deleted) {
+                    val scopeStillActive = activeScopes == null || old == null || old.entry.scope in activeScopes
+                    if (scopeStillActive && old != null && !old.entry.deleted) {
                         val revision = nextClock(stagedClock, maxRevision, now)
                         val tomb = old.entry.tombstone(revision, selfNodeId)
                         stagedSeq += 1L
                         stagedChanges[id] = StoredChange(stagedSeq, tomb, selfNodeId)
+                        stagedPendingApply.remove(id)
                         stagedClock = maxOf(stagedClock, revision)
                         maxRevision = maxOf(maxRevision, revision)
                         mutated++
@@ -131,6 +145,7 @@ object LanSyncJournal {
                 val finalEpoch = enforceLimitsAndPrune(
                     stagedChanges = stagedChanges,
                     stagedObserved = stagedObserved,
+                    stagedPendingApply = stagedPendingApply,
                     peers = peers,
                     currentEpoch = epoch,
                     latestSeq = stagedSeq,
@@ -144,11 +159,35 @@ object LanSyncJournal {
                 changes.putAll(stagedChanges)
                 observed.clear()
                 observed.putAll(stagedObserved)
+                pendingApply.clear()
+                pendingApply.addAll(stagedPendingApply)
             } else if (observedChanged) {
                 observed.clear()
                 observed.putAll(stagedObserved)
             }
             return mutated
+        }
+
+        fun pendingLocalApply(snapshot: LanSyncCoordinator.Snapshot): List<LanHistoryEntry> {
+            val activeScopes = snapshot.activeScopes
+            val pending = ArrayList<LanHistoryEntry>()
+            for (stored in changes.values.sortedBy { it.seq }) {
+                val entry = stored.entry
+                if (activeScopes != null && entry.scope !in activeScopes) continue
+                val id = entry.id()
+                val localEntry = snapshot.entries[id]
+                val explicitlyPending = id in pendingApply
+                if (entry.deleted) {
+                    if (explicitlyPending && localEntry != null) {
+                        pending.add(entry)
+                    }
+                } else {
+                    if (localEntry == null || explicitlyPending) {
+                        pending.add(entry)
+                    }
+                }
+            }
+            return pending
         }
 
         fun applyRemoteWinning(
@@ -163,6 +202,7 @@ object LanSyncJournal {
 
             val stagedChanges = LinkedHashMap(changes)
             val stagedObserved = LinkedHashMap(observed)
+            val stagedPendingApply = LinkedHashSet(pendingApply)
             var stagedSeq = latestSeq
             var stagedClock = clock
             val winnersById = LinkedHashMap<String, LanHistoryEntry>()
@@ -173,6 +213,7 @@ object LanSyncJournal {
                 if (existing == null || LanHistoryEntry.compare(entry, existing.entry) > 0) {
                     stagedSeq += 1L
                     stagedChanges[id] = StoredChange(stagedSeq, entry, fromNodeId)
+                    stagedPendingApply.add(id)
                     stagedClock = maxOf(stagedClock, entry.revision)
                     winnersById[id] = entry
                 }
@@ -181,9 +222,13 @@ object LanSyncJournal {
             if (winnersById.isEmpty()) return emptyList()
 
             val sizingObserved = LinkedHashMap(stagedObserved)
+            val sizingPendingApply = LinkedHashSet(stagedPendingApply)
             for ((id, winner) in winnersById) {
-                if (!winner.deleted && !sizingObserved.containsKey(id)) {
-                    sizingObserved[id] = winner.fingerprint()
+                if (!winner.deleted) {
+                    if (!sizingObserved.containsKey(id)) {
+                        sizingObserved[id] = winner.fingerprint()
+                    }
+                    sizingPendingApply.remove(id)
                 }
             }
             val sizingPeers = LinkedHashMap(peers)
@@ -193,6 +238,8 @@ object LanSyncJournal {
                 stagedChanges = stagedChanges,
                 stagedObserved = stagedObserved,
                 sizingObserved = sizingObserved,
+                stagedPendingApply = stagedPendingApply,
+                sizingPendingApply = sizingPendingApply,
                 peers = sizingPeers,
                 currentEpoch = epoch,
                 latestSeq = stagedSeq,
@@ -206,6 +253,8 @@ object LanSyncJournal {
             changes.putAll(stagedChanges)
             observed.clear()
             observed.putAll(stagedObserved)
+            pendingApply.clear()
+            pendingApply.addAll(stagedPendingApply)
             return winnersById.values.toList()
         }
 
@@ -216,6 +265,7 @@ object LanSyncJournal {
                 val item = after[id]
                 if (item == null) observed.remove(id)
                 else observed[id] = item.fingerprint()
+                pendingApply.remove(id)
             }
         }
 
@@ -286,8 +336,18 @@ object LanSyncJournal {
                     throw IllegalArgumentException("SYNC_DOCUMENT_TOO_LARGE")
                 }
 
+                val alreadyCanonical = if (obj.has("canonicalKeys")) {
+                    LanSyncJson.requireBoolean(obj.get("canonicalKeys"), "UNSUPPORTED_SYNC_STATE")
+                } else {
+                    false
+                }
+
                 val loadedChanges = LinkedHashMap<String, StoredChange>(changeRows.size())
+                val seenRawIds = HashSet<String>(changeRows.size())
                 val seenSeqs = HashSet<Long>(changeRows.size())
+                val idRemap = HashMap<String, String>(changeRows.size())
+                val rawEntryByRawId = HashMap<String, LanHistoryEntry>(changeRows.size())
+                val migratedCanonicalIds = LinkedHashSet<String>()
                 var maxSeq = latestSeq
                 var maxClock = clock
                 for (item in changeRows) {
@@ -298,14 +358,37 @@ object LanSyncJournal {
                     } else {
                         ""
                     }
-                    val entry = LanHistoryEntry.fromJson(LanSyncJson.requireObject(row.get("entry"), "INVALID_SYNC_RECORD"))
-                    val stored = StoredChange(seq, entry, origin)
-                    val id = entry.id()
-                    if (loadedChanges.put(id, stored) != null) {
+                    val rawEntry = LanHistoryEntry.fromJson(LanSyncJson.requireObject(row.get("entry"), "INVALID_SYNC_RECORD"))
+                    val rawId = rawEntry.id()
+                    if (!seenRawIds.add(rawId)) {
                         throw IllegalArgumentException("DUPLICATE_SYNC_RECORD")
                     }
                     if (!seenSeqs.add(seq)) {
                         throw IllegalArgumentException("DUPLICATE_SYNC_SEQ")
+                    }
+                    rawEntryByRawId[rawId] = rawEntry
+
+                    val canonicalKey = if (alreadyCanonical) rawEntry.key else LanHistoryMapper.canonicalKey(rawEntry.key)
+                    val keyMigrated = canonicalKey != rawEntry.key
+                    val entry = if (keyMigrated) rawEntry.copy(key = canonicalKey) else rawEntry
+                    val canonicalId = entry.id()
+                    idRemap[rawId] = canonicalId
+                    if (keyMigrated) {
+                        migratedCanonicalIds.add(canonicalId)
+                    }
+
+                    val existing = loadedChanges[canonicalId]
+                    if (existing == null) {
+                        loadedChanges[canonicalId] = StoredChange(seq, entry, origin)
+                    } else {
+                        migratedCanonicalIds.add(canonicalId)
+                        val cmp = LanHistoryEntry.compare(entry, existing.entry)
+                        val mergedSeq = maxOf(existing.seq, seq)
+                        if (cmp > 0 || (cmp == 0 && !keyMigrated)) {
+                            loadedChanges[canonicalId] = StoredChange(mergedSeq, entry, origin)
+                        } else {
+                            loadedChanges[canonicalId] = existing.copy(seq = mergedSeq)
+                        }
                     }
                     if (seq > maxSeq) maxSeq = seq
                     if (entry.revision > maxClock) maxClock = entry.revision
@@ -313,12 +396,27 @@ object LanSyncJournal {
 
                 val observedEntries = LanSyncJson.requireObject(obj.get("observed"), "UNSUPPORTED_SYNC_STATE").entrySet()
                 val loadedObserved = LinkedHashMap<String, String>(observedEntries.size)
+                val observedWinnerByCanonicalId = HashMap<String, LanHistoryEntry>(observedEntries.size)
                 for ((k, v) in observedEntries) {
                     val fp = LanSyncJson.requireString(v, "UNSUPPORTED_SYNC_STATE")
                     if (k.isEmpty() || k.length > MAX_ID_LENGTH || fp.length > MAX_ID_LENGTH) {
                         throw IllegalArgumentException("UNSUPPORTED_SYNC_STATE")
                     }
-                    loadedObserved[k] = fp
+                    val remapped = idRemap[k]
+                    if (remapped != null) {
+                        val candidateEntry = rawEntryByRawId[k]
+                        val prevWinner = observedWinnerByCanonicalId[remapped]
+                        val shouldReplace = !loadedObserved.containsKey(remapped) ||
+                            (candidateEntry != null && (prevWinner == null || LanHistoryEntry.compare(candidateEntry, prevWinner) > 0))
+                        if (shouldReplace) {
+                            loadedObserved[remapped] = fp
+                            if (candidateEntry != null) {
+                                observedWinnerByCanonicalId[remapped] = candidateEntry
+                            }
+                        }
+                    } else if (!loadedObserved.containsKey(k)) {
+                        loadedObserved[k] = fp
+                    }
                 }
 
                 val peerEntries = LanSyncJson.requireObject(obj.get("peers"), "UNSUPPORTED_SYNC_STATE").entrySet()
@@ -334,7 +432,28 @@ object LanSyncJournal {
                     loadedPeers[peerId] = PeerCursor(cursorEpoch, lastPulled, lastPushed)
                 }
 
-                return State(epoch, maxSeq, maxClock, loadedChanges, loadedObserved, loadedPeers)
+                val loadedPendingApply = LinkedHashSet<String>()
+                if (obj.has("pendingApply")) {
+                    val pendingRows = LanSyncJson.requireArray(obj.get("pendingApply"), "UNSUPPORTED_SYNC_STATE")
+                    for (item in pendingRows) {
+                        val rawId = LanSyncJson.requireString(item, "UNSUPPORTED_SYNC_STATE")
+                        if (rawId.isEmpty() || rawId.length > MAX_ID_LENGTH) {
+                            throw IllegalArgumentException("UNSUPPORTED_SYNC_STATE")
+                        }
+                        val mappedId = idRemap[rawId] ?: rawId
+                        if (loadedChanges.containsKey(mappedId)) {
+                            loadedPendingApply.add(mappedId)
+                        }
+                    }
+                }
+                for (id in migratedCanonicalIds) {
+                    val migratedEntry = loadedChanges[id]?.entry ?: continue
+                    if (!migratedEntry.deleted || loadedObserved.containsKey(id)) {
+                        loadedPendingApply.add(id)
+                    }
+                }
+
+                return State(epoch, maxSeq, maxClock, loadedChanges, loadedObserved, loadedPeers, loadedPendingApply)
             }
         }
     }
@@ -405,6 +524,8 @@ object LanSyncJournal {
         stagedChanges: MutableMap<String, StoredChange>,
         stagedObserved: MutableMap<String, String>,
         sizingObserved: MutableMap<String, String> = stagedObserved,
+        stagedPendingApply: MutableSet<String> = LinkedHashSet(),
+        sizingPendingApply: MutableSet<String> = stagedPendingApply,
         peers: Map<String, PeerCursor>,
         currentEpoch: String,
         latestSeq: Long,
@@ -412,14 +533,21 @@ object LanSyncJournal {
         now: Long
     ): String {
         val countExceeded = stagedChanges.size > LanSyncProtocol.MAX_RECORDS
-        val upperBytes = quickUpperBoundBytes(currentEpoch, stagedChanges, sizingObserved, peers)
+        val upperBytes = quickUpperBoundBytes(currentEpoch, stagedChanges, sizingObserved, peers, sizingPendingApply)
         if (!countExceeded && upperBytes <= LanSyncProtocol.MAX_DOCUMENT_BYTES) {
             return currentEpoch
         }
 
         var workingEpoch = currentEpoch
-        var serializedBytes = serializeState(workingEpoch, latestSeq, clock, stagedChanges, sizingObserved, peers)
-            .toByteArray(Charsets.UTF_8).size
+        var serializedBytes = serializeState(
+            workingEpoch,
+            latestSeq,
+            clock,
+            stagedChanges,
+            sizingObserved,
+            peers,
+            sizingPendingApply
+        ).toByteArray(Charsets.UTF_8).size
         val needsPrune = stagedChanges.size > LanSyncProtocol.MAX_RECORDS ||
             serializedBytes > LanSyncProtocol.MAX_DOCUMENT_BYTES
 
@@ -432,13 +560,24 @@ object LanSyncJournal {
                 for (id in prunable) {
                     stagedChanges.remove(id)
                     stagedObserved.remove(id)
+                    stagedPendingApply.remove(id)
                     if (sizingObserved !== stagedObserved) {
                         sizingObserved.remove(id)
                     }
+                    if (sizingPendingApply !== stagedPendingApply) {
+                        sizingPendingApply.remove(id)
+                    }
                 }
                 workingEpoch = nextEpoch(currentEpoch)
-                serializedBytes = serializeState(workingEpoch, latestSeq, clock, stagedChanges, sizingObserved, peers)
-                    .toByteArray(Charsets.UTF_8).size
+                serializedBytes = serializeState(
+                    workingEpoch,
+                    latestSeq,
+                    clock,
+                    stagedChanges,
+                    sizingObserved,
+                    peers,
+                    sizingPendingApply
+                ).toByteArray(Charsets.UTF_8).size
             }
         }
 
@@ -462,9 +601,10 @@ object LanSyncJournal {
         epoch: String,
         changes: Map<String, StoredChange>,
         observed: Map<String, String>,
-        peers: Map<String, PeerCursor>
+        peers: Map<String, PeerCursor>,
+        pendingApply: Set<String>
     ): Long {
-        var total = 256L + 6L * epoch.length
+        var total = 288L + 6L * epoch.length
         for (rec in changes.values) {
             val e = rec.entry
             total += 240L + 6L * rec.originNodeId.length + 6L * e.key.length + 6L * e.device.length + e.canonicalValueBytes
@@ -475,6 +615,12 @@ object LanSyncJournal {
         for ((k, v) in peers) {
             total += 128L + 6L * k.length + 6L * v.epoch.length
         }
+        if (pendingApply.isNotEmpty()) {
+            total += 32L
+            for (id in pendingApply) {
+                total += 8L + 6L * id.length
+            }
+        }
         return total
     }
 
@@ -484,11 +630,13 @@ object LanSyncJournal {
         clock: Long,
         changes: Map<String, StoredChange>,
         observed: Map<String, String>,
-        peers: Map<String, PeerCursor>
+        peers: Map<String, PeerCursor>,
+        pendingApply: Set<String>
     ): String {
         val root = JsonObject()
         root.addProperty("schema", STATE_SCHEMA)
         root.addProperty("version", STATE_VERSION)
+        root.addProperty("canonicalKeys", true)
         root.addProperty("epoch", epoch)
         root.addProperty("latestSeq", latestSeq)
         root.addProperty("clock", clock)
@@ -518,6 +666,14 @@ object LanSyncJournal {
             peersObj.add(peerId, cursorObj)
         }
         root.add("peers", peersObj)
+
+        if (pendingApply.isNotEmpty()) {
+            val pendingRows = JsonArray()
+            for (id in pendingApply.sorted()) {
+                pendingRows.add(id)
+            }
+            root.add("pendingApply", pendingRows)
+        }
         return root.toString()
     }
 }

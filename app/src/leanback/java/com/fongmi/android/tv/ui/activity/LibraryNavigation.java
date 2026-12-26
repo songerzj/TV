@@ -31,10 +31,15 @@ public final class LibraryNavigation {
     }
 
     public static void history(Activity activity, History history) {
+        if (history == null) return;
+        String siteKey = history.getSiteKey();
+        String vodId = history.getVodId();
         if (!ExperienceSettings.usesLibrary()) {
-            VideoActivity.start(activity, history.getSiteKey(), history.getVodId(), history.getVodName(), history.getVodPic());
+            if (siteKey.isEmpty() || vodId.isEmpty()) return;
+            VideoActivity.start(activity, siteKey, vodId, history.getVodName(), history.getVodPic());
             return;
         }
+        if (DiscoverMediaKey.parse(history.getMediaRef()) == null && (siteKey.isEmpty() || vodId.isEmpty())) return;
         LibraryDetailActivity.resume(activity, history);
     }
 

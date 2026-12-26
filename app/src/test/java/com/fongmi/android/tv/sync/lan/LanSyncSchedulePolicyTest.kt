@@ -2045,7 +2045,8 @@ class LanSyncSchedulePolicyTest {
         clock: () -> Long = { System.currentTimeMillis() },
         policy: LanSyncSchedulePolicy = LanSyncSchedulePolicy(),
         workerExecutor: Executor? = null,
-        scheduleDelayed: ((Long, Runnable) -> (() -> Unit))? = null
+        scheduleDelayed: ((Long, Runnable) -> (() -> Unit))? = null,
+        localExecutor: Executor? = null
     ): LanSyncManager = LanSyncManager(
         optionsProvider = optionsProvider,
         nodeIdProvider = { nodeId },
@@ -2070,7 +2071,8 @@ class LanSyncSchedulePolicyTest {
         runResponderTask = { it.run() },
         policy = policy,
         workerExecutor = workerExecutor,
-        scheduleDelayed = scheduleDelayed
+        scheduleDelayed = scheduleDelayed,
+        localExecutor = localExecutor
     )
 
     @Test
@@ -2161,6 +2163,655 @@ class LanSyncSchedulePolicyTest {
         assertEquals(0, scanCalls.get())
     }
 
+    @Test
+    fun offlineLocalEditsAndDeletesJournalImmediatelyAtEditTimeWithoutClobberingNewerRemoteOnReconnect() {
+        val now = AtomicLong(1_000_000L)
+        val isLan = AtomicBoolean(true)
+        val relayUrl = "http://192.168.1.10:9979"
+        val relay = FakeRemoteNode("node-relay", "Home-PC", LanSyncCoordinator.ROLE_RELAY, testToken)
+        val localStore = InMemoryLocalStore()
+        val journal = InMemoryJournalStore()
+        val initialEdit = sampleEntry("site@@@show1", rev = 900_000L, position = 100L, device = "node-phone")
+        val initialDelete = sampleEntry("site@@@show2", rev = 900_000L, position = 50L, device = "node-phone")
+        localStore.put(initialEdit)
+        localStore.put(initialDelete)
+
+        val manager = createManager(
+            options = LanSyncSettings.Options(enabled = true, relayUrl = relayUrl, token = testToken),
+            nodeId = "node-phone",
+            localStore = localStore,
+            journal = journal,
+            clientFactory = { _, _ -> RoutingRemoteClient(mapOf(relayUrl to relay)) },
+            isLanConnected = { isLan.get() },
+            clock = { now.get() },
+            workerExecutor = Executor { it.run() },
+            scheduleDelayed = { _, _ -> {} },
+            localExecutor = Executor { it.run() }
+        )
+
+        // Baseline online sync uploads show1 and show2.
+        manager.syncNow {}
+        waitIdle(manager)
+        assertTrue(relay.hasEntry(initialEdit.id()))
+        assertTrue(relay.hasEntry(initialDelete.id()))
+
+        // Phone goes offline / cellular (isLan = false) AND enters backoff!
+        isLan.set(false)
+        now.set(1_100_000L)
+        // User edits show1 offline at t=1_100_000L and deletes show2 offline at t=1_105_000L.
+        localStore.put(sampleEntry("site@@@show1", rev = 1_100_000L, position = 200L, device = ""))
+        manager.onPlaybackSaved(exit = true)
+        now.set(1_105_000L)
+        localStore.remove(initialDelete.id())
+        manager.onHistoryDeleted()
+
+        // Both changes MUST be stamped in journal IMMEDIATELY at edit time even while offline!
+        val offlineState = journal.read()
+        val offlineEditChange = offlineState.changes[initialEdit.id()]!!
+        val offlineDeleteChange = offlineState.changes[initialDelete.id()]!!
+        assertEquals(1_100_000L, offlineEditChange.entry.revision)
+        assertEquals(200L, offlineEditChange.entry.value.get("position").asLong)
+        assertEquals(1_105_000L, offlineDeleteChange.entry.revision)
+        assertTrue(offlineDeleteChange.entry.deleted)
+
+        // Later at t=1_500_000L, TV updates show1 on relay to a NEWER position (800L, rev=1_500_000L).
+        relay.seed(sampleEntry("site@@@show1", rev = 1_500_000L, position = 800L, device = "node-tv"))
+
+        // Phone reconnects much later at t=2_000_000L and syncs.
+        now.set(2_000_000L)
+        isLan.set(true)
+        manager.onAppForeground()
+        waitIdle(manager)
+
+        // Because the offline edit was stamped at t=1_100_000L (NOT t=2_000_000L!), TV's newer progress (800L) wins,
+        // while the offline deletion of show2 propagates cleanly to relay!
+        assertEquals(800L, localStore.snapshot().entries[initialEdit.id()]!!.value.get("position").asLong)
+        assertTrue(relay.pull(0L, 200, testToken).changes.any { it.entry.id() == initialDelete.id() && it.entry.deleted })
+    }
+
+    @Test
+    fun onVodConfigLoadedReconcilesPreviouslySyncedEntriesOfflineAndNotifiesHistoryRefresh() {
+        val now = AtomicLong(2_000_000L)
+        val scopeExtra = "b".repeat(64)
+        val isLan = AtomicBoolean(true)
+        val relayUrl = "http://192.168.1.10:9979"
+        val extraEntry = LanHistoryEntry(
+            scope = scopeExtra,
+            key = "siteB@@@movie1",
+            revision = 1_900_000L,
+            device = "node-tv",
+            deleted = false,
+            value = JsonObject().apply {
+                addProperty("vodName", "新订阅电影")
+                addProperty("createTime", 1_900_000L)
+                addProperty("position", 420_000L)
+                addProperty("duration", 5_400_000L)
+            }
+        )
+        val relay = FakeRemoteNode("node-relay", "Home-PC", LanSyncCoordinator.ROLE_RELAY, testToken).apply {
+            seed(extraEntry)
+        }
+        val activeScopes = LinkedHashSet<String>(listOf(testScope))
+        val localEntries = LinkedHashMap<String, LanHistoryEntry>()
+        val scopedStore = object : LanSyncCoordinator.LocalStore {
+            override fun snapshot(): LanSyncCoordinator.Snapshot {
+                val copy = LinkedHashMap(localEntries)
+                val fps = copy.mapValues { it.value.fingerprint() }
+                return LanSyncCoordinator.Snapshot(copy, fps, activeScopes.toSet())
+            }
+
+            override fun apply(
+                winners: List<LanHistoryEntry>,
+                before: LanSyncCoordinator.Snapshot
+            ): LanSyncCoordinator.Applied {
+                val settled = LinkedHashSet<String>()
+                val unmapped = LinkedHashSet<String>()
+                var updated = 0
+                var skipped = 0
+                for (w in winners) {
+                    if (w.scope !in activeScopes) {
+                        skipped++
+                        unmapped.add(w.id())
+                        continue
+                    }
+                    localEntries[w.id()] = w
+                    settled.add(w.id())
+                    updated++
+                }
+                return LanSyncCoordinator.Applied(snapshot(), settled, updated, 0, skipped, unmapped, emptySet())
+            }
+        }
+        val journal = InMemoryJournalStore()
+        val refreshCount = AtomicInteger(0)
+
+        val manager = createManager(
+            options = LanSyncSettings.Options(enabled = true, relayUrl = relayUrl, token = testToken),
+            nodeId = "node-phone",
+            localStore = scopedStore,
+            journal = journal,
+            clientFactory = { _, _ -> RoutingRemoteClient(mapOf(relayUrl to relay)) },
+            isLanConnected = { isLan.get() },
+            onHistoryRefreshed = { refreshCount.incrementAndGet() },
+            clock = { now.get() },
+            workerExecutor = Executor { it.run() },
+            localExecutor = Executor { it.run() }
+        )
+
+        // Pull while scopeExtra is NOT added yet -> stored in journal, skipped locally, 0 refreshes.
+        manager.syncNow {}
+        waitIdle(manager)
+        assertTrue(journal.read().changes.containsKey(extraEntry.id()))
+        assertFalse(localEntries.containsKey(extraEntry.id()))
+        assertEquals(0, refreshCount.get())
+
+        // User goes offline and adds scopeExtra subscription -> onVodConfigLoaded() immediately reconciles into Room!
+        isLan.set(false)
+        activeScopes.add(scopeExtra)
+        manager.onVodConfigLoaded()
+        waitIdle(manager)
+
+        assertTrue(localEntries.containsKey(extraEntry.id()))
+        assertEquals(420_000L, localEntries[extraEntry.id()]!!.value.get("position").asLong)
+        assertEquals(1, refreshCount.get())
+    }
+
+    @Test
+    fun concurrentLocalSpeedChangeDuringPullAutoReconcilesAndPreservesSpeed() {
+        val now = AtomicLong(3_000_000L)
+        val relayUrl = "http://192.168.1.10:9979"
+        val initial = sampleEntry("site@@@ep1", rev = 1000L, position = 100L, device = "node-tv")
+        val remoteAdvance = sampleEntry("site@@@ep1", rev = 2000L, position = 700L, device = "node-phone")
+        val relay = FakeRemoteNode("node-relay", "Home-PC", LanSyncCoordinator.ROLE_RELAY, testToken).apply {
+            seed(remoteAdvance)
+        }
+        val localRow = AtomicReference(initial)
+        val localSpeed = AtomicReference(1.0f)
+        val localStore = object : LanSyncCoordinator.LocalStore {
+            override fun snapshot(): LanSyncCoordinator.Snapshot {
+                val entry = localRow.get()
+                val id = entry.id()
+                return LanSyncCoordinator.Snapshot(
+                    entries = mapOf(id to entry),
+                    fingerprints = mapOf(id to "${entry.fingerprint()}|speed=${localSpeed.get()}"),
+                    activeScopes = setOf(testScope)
+                )
+            }
+
+            override fun apply(
+                winners: List<LanHistoryEntry>,
+                before: LanSyncCoordinator.Snapshot
+            ): LanSyncCoordinator.Applied {
+                val settled = LinkedHashSet<String>()
+                val conflict = LinkedHashSet<String>()
+                var updated = 0
+                var skipped = 0
+                for (w in winners) {
+                    val id = w.id()
+                    val currentFp = "${localRow.get().fingerprint()}|speed=${localSpeed.get()}"
+                    if (before.fingerprints[id] != currentFp) {
+                        skipped++
+                        conflict.add(id)
+                        continue
+                    }
+                    localRow.set(w)
+                    settled.add(id)
+                    updated++
+                }
+                return LanSyncCoordinator.Applied(snapshot(), settled, updated, 0, skipped, emptySet(), conflict)
+            }
+        }
+        val journal = InMemoryJournalStore().apply {
+            write(LanSyncJournal.State.empty().apply {
+                observeLocal(mapOf(initial.id() to initial), "node-tv", 1000L, setOf(testScope))
+            })
+        }
+        val mutatedSpeed = AtomicBoolean(false)
+        val refreshCount = AtomicInteger(0)
+
+        val manager = createManager(
+            options = LanSyncSettings.Options(enabled = true, relayUrl = relayUrl, token = testToken),
+            nodeId = "node-tv",
+            localStore = localStore,
+            journal = journal,
+            clientFactory = { _, _ ->
+                object : LanSyncCoordinator.RemoteClient {
+                    override fun info(baseUrl: String) = relay.info()
+                    override fun pull(baseUrl: String, since: Long, limit: Int, token: String): LanSyncProtocol.ChangesPage {
+                        if (mutatedSpeed.compareAndSet(false, true)) {
+                            localSpeed.set(2.0f)
+                        }
+                        return relay.pull(since, limit, token)
+                    }
+                    override fun push(baseUrl: String, request: LanSyncProtocol.PushRequest, token: String) =
+                        relay.push(request, token)
+                }
+            },
+            onHistoryRefreshed = { refreshCount.incrementAndGet() },
+            clock = { now.get() },
+            workerExecutor = Executor { it.run() },
+            localExecutor = Executor { it.run() }
+        )
+
+        manager.syncNow {}
+        waitIdle(manager)
+
+        // Automatic conflict reconciliation merged remote position=700L while preserving local speed=2.0f!
+        assertEquals(700L, localRow.get().value.get("position").asLong)
+        assertEquals(2.0f, localSpeed.get(), 0.001f)
+        assertTrue(refreshCount.get() >= 1)
+    }
+
+    @Test
+    fun inboundReceivePushCanonicalizesLegacyRelease6Keys() {
+        val now = AtomicLong(4_000_000L)
+        val localStore = InMemoryLocalStore()
+        val journal = InMemoryJournalStore()
+        val manager = createManager(
+            options = LanSyncSettings.Options(enabled = true, token = testToken),
+            nodeId = "node-tv",
+            localStore = localStore,
+            journal = journal,
+            clock = { now.get() }
+        )
+
+        val legacyEntry = sampleEntry("site@@@vod99@@@1", rev = 3000L, position = 333L, device = "node-legacy")
+        val canonicalEntry = legacyEntry.copy(key = "site@@@vod99")
+        val res = manager.asServerHandler().receivePush(
+            LanSyncProtocol.PushRequest(LanSyncProtocol.PROTOCOL, "node-legacy", listOf(legacyEntry))
+        )
+        assertEquals(1, res.accepted)
+        assertTrue(localStore.snapshot().entries.containsKey(canonicalEntry.id()))
+        assertFalse(localStore.snapshot().entries.containsKey(legacyEntry.id()))
+        assertEquals("site@@@vod99", journal.read().changes[canonicalEntry.id()]!!.entry.key)
+    }
+
+    @Test
+    fun isLanTransportRejectsCellularWithVpnAndVpnOnlyAndAcceptsWifiOrEthernet() {
+        assertFalse(LanSyncManager.isLanTransport(hasWifi = false, hasEthernet = false, hasCellular = true, hasVpn = true))
+        assertFalse(LanSyncManager.isLanTransport(hasWifi = false, hasEthernet = false, hasCellular = false, hasVpn = true))
+        assertFalse(LanSyncManager.isLanTransport(hasWifi = false, hasEthernet = false, hasCellular = true, hasVpn = false))
+        assertFalse(LanSyncManager.isLanTransport(hasWifi = false, hasEthernet = false, hasCellular = false, hasVpn = false))
+        assertTrue(LanSyncManager.isLanTransport(hasWifi = true, hasEthernet = false, hasCellular = false, hasVpn = true))
+        assertTrue(LanSyncManager.isLanTransport(hasWifi = true, hasEthernet = false, hasCellular = true, hasVpn = false))
+        assertTrue(LanSyncManager.isLanTransport(hasWifi = false, hasEthernet = true, hasCellular = false, hasVpn = false))
+    }
+
+    @Test
+    fun autoP2pFallbackEvictsDeadCachedPeerAndForcesImmediateUdpRescan() {
+        val now = AtomicLong(5_000_000L)
+        val deadPeerUrl = "http://192.168.1.31:9978"
+        val livePeerUrl = "http://192.168.1.32:9978"
+        val livePeer = FakeRemoteNode("node-live", "Bedroom-TV", LanSyncCoordinator.ROLE_PEER, testToken).apply {
+            seed(sampleEntry("site@@@fresh", rev = 5000L, position = 400L, device = "node-live"))
+        }
+        val scanCalls = AtomicInteger(0)
+        val localStore = InMemoryLocalStore()
+        val journal = InMemoryJournalStore()
+        val outcomes = CopyOnWriteArrayList<LanSyncCoordinator.SyncOutcome>()
+
+        val manager = createManager(
+            options = LanSyncSettings.Options(enabled = true, relayUrl = "", token = testToken, allowP2pFallback = true),
+            nodeId = "node-living",
+            recordSuccess = { outcome, _ -> outcomes.add(outcome) },
+            localStore = localStore,
+            journal = journal,
+            scanner = { _, _, _ ->
+                val count = scanCalls.incrementAndGet()
+                if (count == 1) {
+                    // First scan finds peer at old IP (.31).
+                    listOf(
+                        LanSyncDiscovery.DiscoveredNode(
+                            baseUrl = deadPeerUrl,
+                            nodeId = "node-live",
+                            role = LanSyncCoordinator.ROLE_PEER,
+                            name = "Bedroom-TV",
+                            deviceType = "tv",
+                            authRequired = true,
+                            groupHash = testGroupHash,
+                            seenAtMs = now.get()
+                        )
+                    )
+                } else {
+                    // Forced rescan discovers peer's new DHCP IP (.32)!
+                    listOf(
+                        LanSyncDiscovery.DiscoveredNode(
+                            baseUrl = livePeerUrl,
+                            nodeId = "node-live",
+                            role = LanSyncCoordinator.ROLE_PEER,
+                            name = "Bedroom-TV",
+                            deviceType = "tv",
+                            authRequired = true,
+                            groupHash = testGroupHash,
+                            seenAtMs = now.get()
+                        )
+                    )
+                }
+            },
+            clientFactory = { _, _ -> RoutingRemoteClient(mapOf(livePeerUrl to livePeer)) },
+            clock = { now.get() },
+            workerExecutor = Executor { it.run() }
+        )
+
+        // Seed cache with deadPeerUrl via scanLan (simulating an earlier discovery within the 5-minute TTL).
+        val seeded = CountDownLatch(1)
+        manager.scanLan { seeded.countDown() }
+        assertTrue(seeded.await(5, TimeUnit.SECONDS))
+        assertEquals(1, scanCalls.get())
+
+        // 10 seconds later (well inside the 5-minute cache TTL), auto-sync runs: deadPeerUrl fails,
+        // so auto P2P fallback MUST evict deadPeerUrl and force an immediate UDP rescan finding livePeerUrl!
+        now.addAndGet(10_000L)
+        manager.onHistoryScreenResumed()
+        waitIdle(manager)
+
+        assertEquals(2, scanCalls.get())
+        assertEquals(1, outcomes.size)
+        assertEquals(LanSyncCoordinator.Mode.P2P, outcomes[0].mode)
+        assertEquals(1, outcomes[0].updated)
+    }
+
+    @Test
+    fun relayCooldownDoesNotSuppressRelayWhenP2pFallbackIsDisabled() {
+        val now = AtomicLong(6_000_000L)
+        val relayUrl = "http://192.168.1.10:9979"
+        val relayOnline = AtomicBoolean(false)
+        val relayAttempts = AtomicInteger(0)
+        val relayNode = FakeRemoteNode("node-relay", "Home-PC", LanSyncCoordinator.ROLE_RELAY, testToken)
+        val policy = LanSyncSchedulePolicy()
+        val outcomes = CopyOnWriteArrayList<LanSyncCoordinator.SyncOutcome>()
+
+        val manager = createManager(
+            options = LanSyncSettings.Options(
+                enabled = true,
+                relayUrl = relayUrl,
+                token = testToken,
+                allowP2pFallback = false
+            ),
+            nodeId = "node-tv",
+            recordSuccess = { outcome, _ -> outcomes.add(outcome) },
+            localStore = InMemoryLocalStore(),
+            journal = InMemoryJournalStore(),
+            clientFactory = { _, _ ->
+                object : LanSyncCoordinator.RemoteClient {
+                    override fun info(baseUrl: String): LanSyncProtocol.NodeInfo {
+                        relayAttempts.incrementAndGet()
+                        if (!relayOnline.get()) throw IOException("offline")
+                        return relayNode.info()
+                    }
+                    override fun pull(baseUrl: String, since: Long, limit: Int, token: String) =
+                        relayNode.pull(since, limit, token)
+                    override fun push(baseUrl: String, request: LanSyncProtocol.PushRequest, token: String) =
+                        relayNode.push(request, token)
+                }
+            },
+            clock = { now.get() },
+            policy = policy,
+            workerExecutor = Executor { it.run() }
+        )
+
+        // Pass 1 fails -> marks relay cooldown (30s) and backoff (15s).
+        manager.onHistoryScreenResumed()
+        waitIdle(manager)
+        assertEquals(1, relayAttempts.get())
+        assertTrue(policy.isRelayInCooldown(now.get() + 16_000L))
+
+        // At +16s (after 15s backoff expires, STILL inside 30s relay cooldown!), relay is back online.
+        // Because allowP2pFallback == false, auto-sync MUST still probe the relay instead of failing blindly!
+        now.addAndGet(16_000L)
+        relayOnline.set(true)
+        manager.onHistoryScreenResumed()
+        waitIdle(manager)
+
+        assertEquals(2, relayAttempts.get())
+        assertEquals(1, outcomes.size)
+        assertEquals(LanSyncCoordinator.Mode.RELAY, outcomes[0].mode)
+    }
+
+    @Test
+    fun statusListenersReceiveRunningAndTerminalNotificationsOnSyncAndSettingsChange() {
+        val now = AtomicLong(7_000_000L)
+        val relayUrl = "http://192.168.1.10:9979"
+        val relay = FakeRemoteNode("node-relay", "Home-PC", LanSyncCoordinator.ROLE_RELAY, testToken)
+        val observedStates = CopyOnWriteArrayList<Boolean>()
+
+        val manager = createManager(
+            options = LanSyncSettings.Options(enabled = true, relayUrl = relayUrl, token = testToken),
+            nodeId = "node-tv",
+            localStore = InMemoryLocalStore(),
+            journal = InMemoryJournalStore(),
+            clientFactory = { _, _ -> RoutingRemoteClient(mapOf(relayUrl to relay)) },
+            clock = { now.get() }
+        )
+        val listener = Runnable { observedStates.add(manager.isRunning()) }
+        manager.addStatusListener(listener)
+
+        val done = CountDownLatch(1)
+        manager.syncNow { done.countDown() }
+        assertTrue(done.await(5, TimeUnit.SECONDS))
+        waitIdle(manager)
+
+        assertTrue("Listener must see running=true and terminal running=false", observedStates.size >= 2)
+        assertTrue(observedStates.first())
+        assertFalse(observedStates.last())
+
+        // Removing listener stops further notifications.
+        val countBeforeRemove = observedStates.size
+        manager.removeStatusListener(listener)
+        manager.onSettingsChanged()
+        assertEquals(countBeforeRemove, observedStates.size)
+    }
+
+    @Test
+    fun localJournalTasksCoalesceAndOnlineBackgroundSyncAdvancesCursorWithoutClampingBackwards() {
+        val now = AtomicLong(8_000_000L)
+        val isLan = AtomicBoolean(false)
+        val relayUrl = "http://192.168.1.10:9979"
+        val relay = FakeRemoteNode("node-relay", "Home-PC", LanSyncCoordinator.ROLE_RELAY, testToken)
+        val localStore = InMemoryLocalStore()
+        val journal = InMemoryJournalStore()
+        val queuedLocalTasks = ConcurrentLinkedQueue<Runnable>()
+
+        val manager = createManager(
+            options = LanSyncSettings.Options(enabled = true, relayUrl = relayUrl, token = testToken),
+            nodeId = "node-phone",
+            localStore = localStore,
+            journal = journal,
+            clientFactory = { _, _ -> RoutingRemoteClient(mapOf(relayUrl to relay)) },
+            isLanConnected = { isLan.get() },
+            clock = { now.get() },
+            workerExecutor = Executor { it.run() },
+            scheduleDelayed = { _, _ -> {} },
+            localExecutor = Executor { queuedLocalTasks.add(it) }
+        )
+
+        // Burst of 5 offline playback saves coalesces into a single localJournalExecutor task!
+        repeat(5) { idx ->
+            now.addAndGet(100L)
+            localStore.put(sampleEntry("site@@@burst", rev = now.get(), position = (idx + 1) * 100L, device = ""))
+            manager.onPlaybackSaved(exit = false)
+        }
+        assertEquals("Burst local edits must coalesce to 1 queued task", 1, queuedLocalTasks.size)
+        queuedLocalTasks.poll()!!.run()
+        assertEquals(500L, journal.read().changes.values.single().entry.value.get("position").asLong)
+
+        // When online and idle, onAppBackground dispatches sync directly without queuing a redundant localJournalExecutor task
+        // and advances lastPushedLocalSeq cleanly without clamping backwards!
+        isLan.set(true)
+        now.addAndGet(1000L)
+        localStore.put(sampleEntry("site@@@bg", rev = now.get(), position = 900L, device = ""))
+        manager.onAppBackground()
+        waitIdle(manager)
+
+        assertTrue("Online immediate onAppBackground must not queue redundant local task", queuedLocalTasks.isEmpty())
+        val afterState = journal.read()
+        val relayCursor = afterState.peers["node-relay"]!!
+        assertEquals("lastPushedLocalSeq must not clamp backwards", afterState.latestSeq, relayCursor.lastPushedLocalSeq)
+
+        // Verify MergingJournalStore with atomic observeLocalAndPersist AND concurrent external seq=3:
+        // 1) Concurrent seq=3 arriving AFTER observeLocalAndPersist (before an apply-only pre-push write
+        //    where state.peers has not changed) MUST keep clamping lastPushedLocalSeq to 2 so seq=3 is NEVER lost.
+        // 2) Atomic observeLocalAndPersist via TransactionalStore.runAtomic with no subsequent concurrent writes
+        //    advances lastPushedLocalSeq cleanly without clamping backwards.
+        val backing = InMemoryJournalStore()
+        val store = InMemoryLocalStore()
+        val sessionNow = AtomicLong(8_500_000L)
+        val sessionManager = createManager(
+            options = LanSyncSettings.Options(enabled = true, relayUrl = relayUrl, token = testToken),
+            nodeId = "node-phone",
+            localStore = store,
+            journal = backing,
+            clientFactory = { _, _ -> RoutingRemoteClient(mapOf(relayUrl to relay)) },
+            isLanConnected = { true },
+            clock = { sessionNow.get() },
+            workerExecutor = Executor { it.run() },
+            scheduleDelayed = { _, _ -> {} }
+        )
+        store.put(sampleEntry("site@@@one", rev = 8_500_000L, position = 10L, device = ""))
+        val seed = backing.read()
+        val seedSnap = store.snapshot()
+        assertEquals(1, seed.observeLocal(seedSnap.entries, "node-phone", 8_500_000L, seedSnap.activeScopes))
+        seed.peers["node-relay"] = LanSyncJournal.PeerCursor("ep-1", 0L, 0L)
+        backing.write(seed)
+
+        sessionNow.set(9_000_000L)
+        store.put(sampleEntry("site@@@two", rev = 9_000_000L, position = 20L, device = ""))
+        sessionManager.runWithOutboundSessionForTest(backing, store, "node-phone") { session, lockedStore ->
+            val state = (session as LanSyncJournal.TransactionalStore).runAtomic {
+                val readState = session.read()
+                val before = lockedStore.snapshot()
+                assertEquals(1, readState.observeLocal(before.entries, "node-phone", 9_000_000L, before.activeScopes))
+                session.write(readState)
+                readState
+            }
+            assertEquals(2L, state.latestSeq)
+            assertEquals(2L, backing.read().latestSeq)
+
+            // Concurrent external write (seq=3) lands AFTER observeLocalAndPersist (e.g. while pulling/computing toPush).
+            sessionNow.set(9_100_000L)
+            val concurrentEntry = sampleEntry("site@@@concurrent-3", rev = 9_100_000L, position = 30L, device = "node-peer")
+            val pushResp = sessionManager.asServerHandler().receivePush(
+                LanSyncProtocol.PushRequest(LanSyncProtocol.PROTOCOL, "node-peer", listOf(concurrentEntry))
+            )
+            assertEquals(1, pushResp.accepted)
+            assertEquals(3L, pushResp.latestSeq)
+
+            // Apply-only pre-push write (state.peers unchanged) merges seq=3 into state,
+            // and MUST NOT disarm minInboundSeqForSession!
+            session.write(state)
+            assertEquals(3L, state.latestSeq)
+
+            // Post-push write advancing lastPushedLocalSeq to state.latestSeq (3) after only pushing seq=1..2
+            // MUST clamp lastPushedLocalSeq back to 2 so seq=3 is never skipped!
+            state.peers["node-relay"] = LanSyncJournal.PeerCursor("ep-1", 0L, state.latestSeq)
+            session.write(state)
+            assertEquals(
+                "Concurrent seq=3 arriving before apply-only pre-push write must clamp lastPushedLocalSeq to 2",
+                2L,
+                backing.read().peers["node-relay"]!!.lastPushedLocalSeq
+            )
+        }
+
+        // Next session: observeLocalAndPersist under runAtomic with no subsequent concurrent writes advances cleanly to seq=4.
+        sessionNow.set(9_200_000L)
+        store.put(sampleEntry("site@@@four", rev = 9_200_000L, position = 40L, device = ""))
+        sessionManager.runWithOutboundSessionForTest(backing, store, "node-phone") { session, lockedStore ->
+            val state = (session as LanSyncJournal.TransactionalStore).runAtomic {
+                val readState = session.read()
+                val before = lockedStore.snapshot()
+                assertEquals(1, readState.observeLocal(before.entries, "node-phone", 9_200_000L, before.activeScopes))
+                session.write(readState)
+                readState
+            }
+            assertEquals(4L, state.latestSeq)
+            state.peers["node-relay"] = LanSyncJournal.PeerCursor("ep-1", 0L, state.latestSeq)
+            session.write(state)
+            assertEquals(
+                "Atomic observeLocalAndPersist without later concurrent writes must not clamp lastPushedLocalSeq backwards",
+                4L,
+                backing.read().peers["node-relay"]!!.lastPushedLocalSeq
+            )
+        }
+    }
+
+    @Test
+    fun httpsLocalRelayIsClassifiedAsLanUsesLanTimeoutsAndCachesInSettings() {
+        val now = AtomicLong(9_000_000L)
+        val httpsLanRelayUrl = "https://192.168.1.40:9979"
+        val relay = FakeRemoteNode("relay-https-lan", "Home-TLS", LanSyncCoordinator.ROLE_RELAY, testToken)
+        val cachedRelay = AtomicReference("")
+        val recordedTimeouts = CopyOnWriteArrayList<Pair<Long, Long>>()
+        val isLan = AtomicBoolean(false)
+        val infoCalls = AtomicInteger(0)
+
+        // 1) Configured HTTPS LAN IP relay must be treated as LAN (skipped on cellular, NOT misclassified as WAN!).
+        val configuredManager = createManager(
+            options = LanSyncSettings.Options(enabled = true, relayUrl = httpsLanRelayUrl, token = testToken),
+            nodeId = "node-phone",
+            localStore = InMemoryLocalStore(),
+            journal = InMemoryJournalStore(),
+            isLanConnected = { isLan.get() },
+            isNetworkConnected = { true },
+            clientFactory = { connectMs, readMs ->
+                recordedTimeouts.add(connectMs to readMs)
+                object : LanSyncCoordinator.RemoteClient {
+                    override fun info(baseUrl: String): LanSyncProtocol.NodeInfo {
+                        infoCalls.incrementAndGet()
+                        return relay.info()
+                    }
+                    override fun pull(baseUrl: String, since: Long, limit: Int, token: String) = relay.pull(since, limit, token)
+                    override fun push(baseUrl: String, request: LanSyncProtocol.PushRequest, token: String) = relay.push(request, token)
+                }
+            },
+            clock = { now.get() },
+            workerExecutor = Executor { it.run() }
+        )
+
+        configuredManager.onAppForeground()
+        waitIdle(configuredManager)
+        assertEquals("HTTPS LAN IP relay must not auto-sync over cellular", 0, infoCalls.get())
+
+        isLan.set(true)
+        now.addAndGet(10_000L)
+        configuredManager.onAppForeground()
+        waitIdle(configuredManager)
+        assertEquals(1, infoCalls.get())
+        assertEquals(
+            listOf(LanSyncTransport.DEFAULT_CONNECT_TIMEOUT_MS to LanSyncTransport.DEFAULT_READ_TIMEOUT_MS),
+            recordedTimeouts
+        )
+
+        // 2) Auto-discovered HTTPS LAN relay (including port 443 without :443) caches cleanly via updateCachedRelay.
+        val httpsPort443Url = "https://192.168.1.41"
+        val discoveredManager = createManager(
+            options = LanSyncSettings.Options(enabled = true, relayUrl = "", token = testToken),
+            nodeId = "node-phone",
+            cachedRelayProvider = { cachedRelay.get() },
+            updateCachedRelay = { cachedRelay.set(it) },
+            localStore = InMemoryLocalStore(),
+            journal = InMemoryJournalStore(),
+            scanner = { _, _, _ ->
+                listOf(
+                    LanSyncDiscovery.DiscoveredNode(
+                        baseUrl = httpsPort443Url,
+                        nodeId = "relay-https-lan",
+                        role = LanSyncCoordinator.ROLE_RELAY,
+                        name = "Home-TLS",
+                        deviceType = "relay",
+                        authRequired = true,
+                        groupHash = testGroupHash,
+                        seenAtMs = now.get()
+                    )
+                )
+            },
+            clientFactory = { _, _ -> RoutingRemoteClient(mapOf(httpsPort443Url to relay)) },
+            clock = { now.get() },
+            workerExecutor = Executor { it.run() }
+        )
+        discoveredManager.syncNow {}
+        waitIdle(discoveredManager)
+        assertEquals(httpsPort443Url, cachedRelay.get())
+    }
+
     private fun waitIdle(manager: LanSyncManager) {
         val deadline = System.currentTimeMillis() + 5_000L
         while (manager.isRunning() && System.currentTimeMillis() < deadline) {
@@ -2201,6 +2852,11 @@ class LanSyncSchedulePolicyTest {
         @Synchronized
         fun put(entry: LanHistoryEntry) {
             rows[entry.id()] = entry
+        }
+
+        @Synchronized
+        fun remove(id: String) {
+            rows.remove(id)
         }
 
         @Synchronized

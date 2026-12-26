@@ -589,4 +589,227 @@ class LanSyncProtocolTest {
             }
         }
     }
+
+    @Test
+    fun discoveryPacketSupportsOptionalHttpAndHttpsSchemeAndRejectsInvalidValues() {
+        val groupHash = LanSyncProtocol.groupHash("secret123")
+        val defaultAnnounce = LanSyncProtocol.DiscoveryPacket.announce(
+            nodeId = "node-tv",
+            role = "relay",
+            name = "Home-Relay",
+            deviceType = "relay",
+            httpPort = 9979,
+            authRequired = true,
+            groupHash = groupHash
+        )
+        assertEquals("http", defaultAnnounce.scheme)
+        assertFalse("Default http scheme must be omitted for canonical JSON compat", defaultAnnounce.toJson().has("scheme"))
+        assertEquals(defaultAnnounce, LanSyncProtocol.DiscoveryPacket.decode(defaultAnnounce.encode()))
+
+        val httpsAnnounce = LanSyncProtocol.DiscoveryPacket.announce(
+            nodeId = "node-relay",
+            role = "relay",
+            name = "TLS-Relay",
+            deviceType = "relay",
+            httpPort = 9979,
+            authRequired = true,
+            groupHash = groupHash,
+            scheme = "https"
+        )
+        assertEquals("https", httpsAnnounce.scheme)
+        assertEquals("https", httpsAnnounce.toJson().get("scheme").asString)
+        val decodedHttps = LanSyncProtocol.DiscoveryPacket.decode(httpsAnnounce.encode())
+        assertEquals(httpsAnnounce, decodedHttps)
+        assertEquals("https", decodedHttps.scheme)
+
+        // Legacy announce JSON without "scheme" defaults to "http".
+        val legacyJson = httpsAnnounce.toJson().apply { remove("scheme") }
+        assertEquals("http", LanSyncProtocol.DiscoveryPacket.fromJson(legacyJson).scheme)
+
+        // Invalid schemes must fail with INVALID_SCHEME.
+        for (badScheme in listOf("ftp", "HTTPS", "HTTP", "", "ws")) {
+            val ctorErr = assertThrows(badScheme, IllegalArgumentException::class.java) {
+                LanSyncProtocol.DiscoveryPacket.announce(
+                    nodeId = "node-relay",
+                    role = "relay",
+                    name = "Bad-Relay",
+                    deviceType = "relay",
+                    httpPort = 9979,
+                    authRequired = true,
+                    groupHash = groupHash,
+                    scheme = badScheme
+                )
+            }
+            assertEquals("INVALID_SCHEME", ctorErr.message)
+
+            val jsonErr = assertThrows(badScheme, IllegalArgumentException::class.java) {
+                LanSyncProtocol.DiscoveryPacket.fromJson(
+                    httpsAnnounce.toJson().apply { addProperty("scheme", badScheme) }
+                )
+            }
+            assertEquals("INVALID_SCHEME", jsonErr.message)
+        }
+        assertEquals(
+            "INVALID_SCHEME",
+            assertThrows(IllegalArgumentException::class.java) {
+                LanSyncProtocol.DiscoveryPacket.fromJson(
+                    httpsAnnounce.toJson().apply { addProperty("scheme", 123) }
+                )
+            }.message
+        )
+        assertEquals(
+            "INVALID_SCHEME",
+            assertThrows(IllegalArgumentException::class.java) {
+                LanSyncProtocol.DiscoveryPacket.fromJson(
+                    httpsAnnounce.toJson().apply { add("scheme", JsonNull.INSTANCE) }
+                )
+            }.message
+        )
+    }
+
+    @Test
+    fun isPortableVodPicMatchesPythonParityAndPreservesRelease6PathAndQueryCompatibility() {
+        val scope = SyncDocument.scope(0, "https://example.com/sub.json")
+        // Legacy Release 6 entries with spaces or backslashes in path/query remain valid.
+        for (legacyOkUrl in listOf(
+            "https://example.com/my poster.jpg",
+            "https://example.com/path\\poster.jpg",
+            "https://example.com/poster.jpg?title=a b&ref=c\\d"
+        )) {
+            assertTrue(legacyOkUrl, LanHistoryEntry.isPortableVodPic(legacyOkUrl))
+            val obj = historyJson("剧", 100L, 10L, 100L).apply { addProperty("vodPic", legacyOkUrl) }
+            assertEquals(legacyOkUrl, LanHistoryEntry(scope, "s@@@pic", 1L, "d1", false, obj).value.get("vodPic").asString)
+        }
+
+        // Authority spaces/backslashes, leading/trailing Python spaces, and C0/DEL/C1 controls must be rejected.
+        for (badUrl in listOf(
+            "https://example\u00A0.com/poster.jpg",
+            "https://example\u3000.com/poster.jpg",
+            "https://exa mple.com/poster.jpg",
+            "https://example.com\\evil/poster.jpg",
+            "\u00A0https://example.com/poster.jpg",
+            "https://example.com/poster.jpg\u00A0",
+            "\u0085https://example.com/poster.jpg",
+            "https://example.com/poster.jpg\u0085",
+            "https://example.com/poster\u0000.jpg",
+            "https://example.com/poster\u001F.jpg",
+            "https://example.com/poster\u007F.jpg",
+            "https://example.com/poster\u0085.jpg",
+            "https://example.com/poster\u009F.jpg"
+        )) {
+            assertFalse(badUrl, LanHistoryEntry.isPortableVodPic(badUrl))
+            val obj = historyJson("剧", 100L, 10L, 100L).apply { addProperty("vodPic", badUrl) }
+            assertThrows(badUrl, IllegalArgumentException::class.java) {
+                LanHistoryEntry(scope, "s@@@pic", 1L, "d1", false, obj)
+            }
+        }
+    }
+
+    @Test
+    fun journalDecodeCanonicalizesLegacyRelease6KeysAndPersistsCanonicalKeysFlag() {
+        val scope = SyncDocument.scope(0, "https://example.com/sub.json")
+        val legacyOld = LanHistoryEntry(scope, "site@@@vod@@@1", 100L, "node-a", false, historyJson("剧", 100L, 100L, 1000L))
+        val legacyNew = LanHistoryEntry(scope, "site@@@vod@@@2", 200L, "node-b", false, historyJson("剧", 200L, 500L, 1000L))
+        val canonical = LanHistoryEntry(scope, "site@@@vod", 200L, "node-b", false, historyJson("剧", 200L, 500L, 1000L))
+
+        val rawJournal = JsonObject().apply {
+            addProperty("schema", LanSyncJournal.STATE_SCHEMA)
+            addProperty("version", LanSyncJournal.STATE_VERSION)
+            addProperty("epoch", "ep-legacy")
+            addProperty("latestSeq", 2L)
+            addProperty("clock", 200L)
+            add("changes", com.google.gson.JsonArray().apply {
+                add(JsonObject().apply {
+                    addProperty("seq", 1L)
+                    addProperty("originNodeId", "node-a")
+                    add("entry", legacyOld.toJson())
+                })
+                add(JsonObject().apply {
+                    addProperty("seq", 2L)
+                    addProperty("originNodeId", "node-b")
+                    add("entry", legacyNew.toJson())
+                })
+            })
+            add("observed", JsonObject().apply {
+                addProperty(legacyOld.id(), legacyOld.fingerprint())
+                addProperty(legacyNew.id(), legacyNew.fingerprint())
+            })
+            add("peers", JsonObject())
+        }
+
+        val decoded = LanSyncJournal.State.decode(rawJournal.toString())
+        assertEquals(1, decoded.changes.size)
+        val stored = decoded.changes[canonical.id()]!!
+        assertEquals("site@@@vod", stored.entry.key)
+        assertEquals(200L, stored.entry.revision)
+        assertEquals(500L, stored.entry.value.get("position").asLong)
+        assertEquals("node-b", stored.originNodeId)
+        assertEquals(mapOf(canonical.id() to canonical.fingerprint()), decoded.observed)
+        assertTrue("Migrated/collapsed legacy entry must be queued in pendingApply", canonical.id() in decoded.pendingApply)
+
+        // Observing the matching canonical local Room row emits 0 fake edits and 0 false tombstones!
+        val mutated = decoded.observeLocal(
+            local = mapOf(canonical.id() to canonical),
+            selfNodeId = "node-a",
+            now = 300L,
+            activeScopes = setOf(scope)
+        )
+        assertEquals(0, mutated)
+        assertFalse(decoded.changes[canonical.id()]!!.entry.deleted)
+
+        // Migrated Release 6 tombstones absent from observed must NOT sit in pendingApply forever,
+        // while a migrated tombstone colliding with a live observed row MUST be queued in pendingApply.
+        val historicalTombstone = LanHistoryEntry(scope, "site@@@hist-tomb@@@1", 150L, "node-a", true, JsonObject())
+        val collidingLive = LanHistoryEntry(scope, "site@@@del-collide@@@1", 100L, "node-a", false, historyJson("待删", 100L, 50L, 1000L))
+        val collidingTombstone = LanHistoryEntry(scope, "site@@@del-collide@@@2", 250L, "node-b", true, JsonObject())
+        val r6TombstoneJournal = JsonObject().apply {
+            addProperty("schema", LanSyncJournal.STATE_SCHEMA)
+            addProperty("version", LanSyncJournal.STATE_VERSION)
+            addProperty("epoch", "ep-legacy-tomb")
+            addProperty("latestSeq", 3L)
+            addProperty("clock", 250L)
+            add("changes", com.google.gson.JsonArray().apply {
+                add(JsonObject().apply {
+                    addProperty("seq", 1L)
+                    addProperty("originNodeId", "node-a")
+                    add("entry", historicalTombstone.toJson())
+                })
+                add(JsonObject().apply {
+                    addProperty("seq", 2L)
+                    addProperty("originNodeId", "node-a")
+                    add("entry", collidingLive.toJson())
+                })
+                add(JsonObject().apply {
+                    addProperty("seq", 3L)
+                    addProperty("originNodeId", "node-b")
+                    add("entry", collidingTombstone.toJson())
+                })
+            })
+            add("observed", JsonObject().apply {
+                addProperty(collidingLive.id(), collidingLive.fingerprint())
+            })
+            add("peers", JsonObject())
+        }
+        val decodedTombstones = LanSyncJournal.State.decode(r6TombstoneJournal.toString())
+        val histTombId = historicalTombstone.copy(key = "site@@@hist-tomb").id()
+        val collidingTombId = collidingTombstone.copy(key = "site@@@del-collide").id()
+        assertFalse(
+            "Migrated historical tombstone absent from observed must not be added to pendingApply",
+            histTombId in decodedTombstones.pendingApply
+        )
+        assertTrue(
+            "Migrated tombstone colliding with live observed row must be added to pendingApply",
+            collidingTombId in decodedTombstones.pendingApply
+        )
+
+        // Re-encoding persists canonicalKeys=true so keys whose vodId ends in @@@<digits> are NEVER stripped on reload!
+        val stateWithNumericVodId = LanSyncJournal.State.empty()
+        val numericVodIdEntry = LanHistoryEntry(scope, "siteA@@@show@@@2024", 400L, "node-a", false, historyJson("剧", 400L, 120L, 1000L))
+        stateWithNumericVodId.observeLocal(mapOf(numericVodIdEntry.id() to numericVodIdEntry), "node-a", 400L, setOf(scope))
+        val encoded = stateWithNumericVodId.encode()
+        assertTrue(encoded.contains("\"canonicalKeys\":true"))
+        val reloaded = LanSyncJournal.State.decode(encoded)
+        assertEquals("siteA@@@show@@@2024", reloaded.changes[numericVodIdEntry.id()]!!.entry.key)
+        assertTrue(reloaded.pendingApply.isEmpty())
+    }
 }

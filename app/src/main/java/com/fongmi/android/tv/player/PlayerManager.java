@@ -498,7 +498,7 @@ public class PlayerManager implements ParseCallback, TimeshiftPlayback.Host {
     public void clearMediaItems() {
         cancelPendingRecovery();
         timeshift.clear();
-        player.clearMediaItems();
+        if (player != null) player.clearMediaItems();
     }
 
     public boolean isRepeatOne() {

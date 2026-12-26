@@ -36,7 +36,8 @@ object LanSyncCoordinator {
 
     data class Snapshot(
         val entries: Map<String, LanHistoryEntry>,
-        val fingerprints: Map<String, String>
+        val fingerprints: Map<String, String>,
+        val activeScopes: Set<String>? = null
     )
 
     data class Applied(
@@ -44,7 +45,9 @@ object LanSyncCoordinator {
         val settled: Set<String>,
         val updated: Int,
         val deleted: Int,
-        val skipped: Int
+        val skipped: Int,
+        val unmappedSkipped: Set<String> = emptySet(),
+        val conflictSkipped: Set<String> = emptySet()
     )
 
     interface RemoteClient {
@@ -79,7 +82,8 @@ object LanSyncCoordinator {
         val updated: Int,
         val deleted: Int,
         val skipped: Int,
-        val pushed: Int
+        val pushed: Int,
+        val conflictSkipped: Int = 0
     )
 
     class Failure @JvmOverloads constructor(
@@ -186,6 +190,7 @@ object LanSyncCoordinator {
         var totalDeleted = 0
         var totalSkipped = 0
         var totalPushed = 0
+        var totalConflictSkipped = 0
 
         for (url in cleanedPeers) {
             if (succeededPeers.size >= MAX_P2P_PEERS) break
@@ -209,6 +214,7 @@ object LanSyncCoordinator {
                 totalDeleted += outcome.deleted
                 totalSkipped += outcome.skipped
                 totalPushed += outcome.pushed
+                totalConflictSkipped += outcome.conflictSkipped
             } catch (e: Failure) {
                 if (isFatalPeerFailure(e.code)) throw e
                 checkNotCanceled()
@@ -237,8 +243,68 @@ object LanSyncCoordinator {
             updated = totalUpdated,
             deleted = totalDeleted,
             skipped = totalSkipped,
-            pushed = totalPushed
+            pushed = totalPushed,
+            conflictSkipped = totalConflictSkipped
         )
+    }
+
+    @JvmStatic
+    fun reconcilePendingEntries(
+        store: LocalStore,
+        journal: LanSyncJournal.Store,
+        selfNodeId: String,
+        now: Long
+    ): Applied = runLocalStore {
+        val action: () -> Applied = {
+            val state = journal.read()
+            val before = store.snapshot()
+            val prevObserved = HashMap(state.observed)
+            val mutated = state.observeLocal(before.entries, selfNodeId, now, before.activeScopes)
+            val pending = state.pendingLocalApply(before)
+            if (pending.isEmpty()) {
+                if (mutated > 0 || state.observed != prevObserved) {
+                    journal.write(state)
+                }
+                Applied(before, emptySet(), 0, 0, 0)
+            } else {
+                val applied = store.apply(pending, before)
+                state.acknowledge(applied.after.entries, applied.settled)
+                if (mutated > 0 || applied.settled.isNotEmpty() || state.observed != prevObserved) {
+                    journal.write(state)
+                }
+                applied
+            }
+        }
+        if (journal is LanSyncJournal.TransactionalStore) journal.runAtomic(action) else action()
+    }
+
+    internal fun canonicalizeEntry(
+        entry: LanHistoryEntry,
+        knownIds: Set<String> = emptySet()
+    ): LanHistoryEntry {
+        if (entry.id() in knownIds) return entry
+        val canonical = LanHistoryMapper.canonicalKey(entry.key)
+        return if (canonical == entry.key) entry else entry.copy(key = canonical)
+    }
+
+    private fun mergeEntriesById(
+        primary: List<LanHistoryEntry>,
+        secondary: List<LanHistoryEntry>
+    ): List<LanHistoryEntry> {
+        if (secondary.isEmpty()) return primary
+        if (primary.isEmpty()) return secondary
+        val merged = LinkedHashMap<String, LanHistoryEntry>(primary.size + secondary.size)
+        for (entry in primary) {
+            merged[entry.id()] = entry
+        }
+        for (entry in secondary) {
+            val id = entry.id()
+            val prev = merged[id]
+            if (prev == null || LanHistoryEntry.compare(entry, prev) > 0) {
+                merged[id] = entry
+            }
+        }
+        return ArrayList(merged.values)
     }
 
     private fun syncTargetInternal(
@@ -322,8 +388,9 @@ object LanSyncCoordinator {
                 if (page.hasMore && (page.nextSeq <= since || page.changes.isEmpty())) {
                     throw Failure(CODE_PROTOCOL_MISMATCH, "NON_ADVANCING_CURSOR")
                 }
+                val knownIds = state.changes.keys + before.entries.keys
                 for (change in page.changes) {
-                    pulledEntries.add(change.entry)
+                    pulledEntries.add(canonicalizeEntry(change.entry, knownIds))
                 }
                 if (pulledEntries.size > LanSyncProtocol.MAX_RECORDS * 2) {
                     throw Failure(CODE_PROTOCOL_MISMATCH, "PULL_RECORD_LIMIT_EXCEEDED")
@@ -345,21 +412,27 @@ object LanSyncCoordinator {
             }
         }
 
-        // 5. Apply winning remote entries to LocalStore and acknowledge settled IDs.
+        // 5. Apply winning remote entries and any previously unapplied journal entries to LocalStore.
         var updated = 0
         var deleted = 0
         var skipped = 0
+        var conflictSkipped = 0
         val winners = runLocalStore {
             state.applyRemoteWinning(pulledEntries, targetNodeId, now)
         }
-        if (winners.isNotEmpty()) {
+        val pendingLocal = runLocalStore {
+            state.pendingLocalApply(before)
+        }
+        val toApply = mergeEntriesById(winners, pendingLocal)
+        if (toApply.isNotEmpty()) {
             checkNotCanceled()
             val applied = runLocalStore {
-                store.apply(winners, before)
+                store.apply(toApply, before)
             }
             updated = applied.updated
             deleted = applied.deleted
             skipped = applied.skipped
+            conflictSkipped = applied.conflictSkipped.size
             runLocalStore {
                 state.acknowledge(applied.after.entries, applied.settled)
             }
@@ -380,7 +453,7 @@ object LanSyncCoordinator {
             cursor = cursor.copy(lastPushedLocalSeq = state.latestSeq)
         }
 
-        if (winners.isNotEmpty() || cursor != persistedCursor) {
+        if (winners.isNotEmpty() || toApply.isNotEmpty() || cursor != persistedCursor) {
             state.peers[targetNodeId] = cursor
             runLocalStore { journal.write(state) }
         }
@@ -445,7 +518,8 @@ object LanSyncCoordinator {
             updated = updated,
             deleted = deleted,
             skipped = skipped,
-            pushed = pushed
+            pushed = pushed,
+            conflictSkipped = conflictSkipped
         )
     }
 
@@ -455,14 +529,17 @@ object LanSyncCoordinator {
         selfNodeId: String,
         now: Long
     ): ObservedContext = runLocalStore {
-        val state = journal.read()
-        val before = store.snapshot()
-        val prevObservedSize = state.observed.size
-        val mutated = state.observeLocal(before.entries, selfNodeId, now)
-        if (mutated > 0 || state.observed.size != prevObservedSize) {
-            journal.write(state)
+        val action: () -> ObservedContext = {
+            val state = journal.read()
+            val before = store.snapshot()
+            val prevObserved = HashMap(state.observed)
+            val mutated = state.observeLocal(before.entries, selfNodeId, now, before.activeScopes)
+            if (mutated > 0 || state.observed != prevObserved) {
+                journal.write(state)
+            }
+            ObservedContext(state, before)
         }
-        ObservedContext(state, before)
+        if (journal is LanSyncJournal.TransactionalStore) journal.runAtomic(action) else action()
     }
 
     private fun chunkPushBatches(

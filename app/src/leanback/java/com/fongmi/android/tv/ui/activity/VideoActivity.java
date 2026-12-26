@@ -180,7 +180,7 @@ public class VideoActivity extends TvPlaybackActivity implements VodPlaybackHost
 
     private Intent libraryResult(boolean selectResources) {
         Intent data = new Intent();
-        if (mHistory != null) data.putExtra("libraryHistory", mHistory.copy().toString());
+        if (mHistory != null && mHistory.canSave()) data.putExtra("libraryHistory", mHistory.copy().toString());
         return data.putExtra("librarySelectResources", selectResources);
     }
 
@@ -861,6 +861,9 @@ public class VideoActivity extends TvPlaybackActivity implements VodPlaybackHost
         updateNavigationKey();
         player().reset();
         player().stop();
+        player().clearMediaItems();
+        player().clear();
+        syncSeekView();
     }
 
     @Override
@@ -868,7 +871,9 @@ public class VideoActivity extends TvPlaybackActivity implements VodPlaybackHost
         cancelPendingSeek();
         if (mSpecs != null) mSpecs.dismiss();
         player().stop();
+        player().clearMediaItems();
         player().clear();
+        syncSeekView();
         mClock.setCallback(null);
         mVod.stopCommunitySkip();
     }
@@ -877,6 +882,7 @@ public class VideoActivity extends TvPlaybackActivity implements VodPlaybackHost
     public void resetPlaybackForError(String msg) {
         if (isLibraryPlayback()) { libraryPlaybackFailed(msg); return; }
         PlaybackReset.afterError(player(), () -> mClock.setCallback(null));
+        syncSeekView();
         showError(msg);
     }
 
@@ -985,11 +991,7 @@ public class VideoActivity extends TvPlaybackActivity implements VodPlaybackHost
         int pos = findEpisodePosition(item);
         mEpisodeSelectedPos = pos;
         mBinding.episode.setSelectedPosition(pos);
-        if (isLibraryPlayback() && mHistory != null && getIntent().hasExtra("mediaEpisode") && !item.isGeneratedLabel() && item.getNumber() > 0) {
-            mHistory.setMediaEpisode(item.getNumber());
-            mHistory.setMediaSeason(item.getLabel().season() != null ? item.getLabel().season()
-                    : (getIntent().hasExtra("mediaSeason") ? getIntent().getIntExtra("mediaSeason", 1) : null));
-        }
+        if (isLibraryPlayback()) com.fongmi.android.tv.source.LibraryResumePolicy.updateLibraryPlaybackCoordinates(mHistory, item, getIntent().hasExtra("mediaEpisode"));
         syncJetStreamCommands();
     }
 
@@ -2080,7 +2082,7 @@ public class VideoActivity extends TvPlaybackActivity implements VodPlaybackHost
     }
 
     private void saveHistory(boolean exit) {
-        boolean owner = service() != null && isOwner();
+        boolean owner = service() != null && isOwner() && !player().isEmpty();
         long position = owner ? player().getPosition() : C.TIME_UNSET;
         long duration = owner ? player().getDuration() : C.TIME_UNSET;
         if (mVod != null) mVod.saveHistory(exit, System.currentTimeMillis(), position, duration);
@@ -2499,6 +2501,7 @@ public class VideoActivity extends TvPlaybackActivity implements VodPlaybackHost
 
     @Override
     protected void onStop() {
+        if (!isChangingConfigurations() && !isFinishing()) saveHistory(false);
         if (mSpecs != null) mSpecs.setStarted(false);
         if (mKeyDown != null) mKeyDown.reset();
         SyncplaySession.get().removeObserver(mSyncplayObserver);

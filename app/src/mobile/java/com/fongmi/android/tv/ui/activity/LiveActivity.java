@@ -574,7 +574,15 @@ public class LiveActivity extends PlaybackActivity implements CustomKeyDown.List
     }
 
     private void setR1Callback() {
+        App.removeCallbacks(mR1);
+        if (isScrubbing()) return;
         App.post(mR1, Constant.INTERVAL_HIDE);
+    }
+
+    @Override
+    protected void onScrubbingChanged(boolean scrubbing) {
+        if (scrubbing) App.removeCallbacks(mR1);
+        else if (isVisible(mBinding.control.getRoot())) setR1Callback();
     }
 
     private void setR3Callback() {
@@ -696,6 +704,8 @@ public class LiveActivity extends PlaybackActivity implements CustomKeyDown.List
     private void stopPlayer() {
         player().clear();
         player().stop();
+        player().clearMediaItems();
+        syncSeekView();
     }
 
     @Override
@@ -750,6 +760,7 @@ public class LiveActivity extends PlaybackActivity implements CustomKeyDown.List
     @Override
     public void resetPlaybackForError(String msg) {
         PlaybackReset.afterError(player());
+        syncSeekView();
         showError(msg);
     }
 
@@ -932,6 +943,8 @@ public class LiveActivity extends PlaybackActivity implements CustomKeyDown.List
         player().reset();
         player().clear();
         player().stop();
+        player().clearMediaItems();
+        syncSeekView();
         resetAdapter();
         hideControl();
         mLive.reset();
@@ -1038,8 +1051,13 @@ public class LiveActivity extends PlaybackActivity implements CustomKeyDown.List
         return isOwner() && !isStop() ? player().getPlayer().getCurrentMediaItem() : null;
     }
 
+    private boolean canSeek() {
+        return service() != null && isNativePlaybackCurrent() && player().canSeek();
+    }
+
     @Override
     public void onSpeedUp() {
+        if (!isPlaybackReady() || !isNativePlaybackCurrent()) return;
         if (player().isLive()) return;
         if (!player().isPlaying()) return;
         mBinding.widget.speed.setVisibility(View.VISIBLE);
@@ -1050,7 +1068,8 @@ public class LiveActivity extends PlaybackActivity implements CustomKeyDown.List
     @Override
     public void onSpeedEnd() {
         mBinding.widget.speed.clearAnimation();
-        PlaybackAction.setSpeed(player(), mBinding.control.action.speed, 1.0f);
+        mBinding.widget.speed.setVisibility(View.GONE);
+        if (isPlaybackReady() && isNativePlaybackCurrent()) PlaybackAction.setSpeed(player(), mBinding.control.action.speed, 1.0f);
     }
 
     @Override
@@ -1085,7 +1104,7 @@ public class LiveActivity extends PlaybackActivity implements CustomKeyDown.List
 
     @Override
     public void onSeeking(long time) {
-        if (!player().canSeek()) return;
+        if (!canSeek()) return;
         mBinding.widget.action.setImageResource(time > 0 ? R.drawable.ic_widget_forward : R.drawable.ic_widget_rewind);
         mBinding.widget.time.setText(player().getPositionTime(time));
         mBinding.widget.seek.setVisibility(View.VISIBLE);
@@ -1094,7 +1113,7 @@ public class LiveActivity extends PlaybackActivity implements CustomKeyDown.List
 
     @Override
     public void onSeekEnd(long time) {
-        if (!player().canSeek()) return;
+        if (!canSeek()) return;
         seekTo(time);
     }
 
@@ -1167,6 +1186,7 @@ public class LiveActivity extends PlaybackActivity implements CustomKeyDown.List
 
     @Override
     protected void onStop() {
+        if (mKeyDown != null) mKeyDown.cancelGesture();
         super.onStop();
         if (!isAudioOnly()) setStop(true);
     }

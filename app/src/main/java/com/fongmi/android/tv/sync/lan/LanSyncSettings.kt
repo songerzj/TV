@@ -122,7 +122,7 @@ object LanSyncSettings {
     fun normalizeLanPeerUrl(raw: String?): String = normalizeUrl(raw, allowWan = false)
 
     /**
-     * Returns true iff [url] is an HTTP URL targeting a local/private IP literal (no DNS lookup).
+     * Returns true iff [url] is an HTTP or HTTPS URL targeting a local/private IP literal (no DNS lookup).
      */
     @JvmStatic
     fun isLocalRelayUrl(url: String?): Boolean {
@@ -131,7 +131,8 @@ object LanSyncSettings {
         return try {
             val normalized = normalizeRelayUrl(trimmed)
             val uri = URI(normalized)
-            if (!"http".equals(uri.scheme, ignoreCase = true)) return false
+            val scheme = uri.scheme?.lowercase(Locale.ROOT) ?: return false
+            if (scheme != "http" && scheme != "https") return false
             val rawHost = uri.host ?: return false
             val bareHost = if (rawHost.startsWith("[") && rawHost.endsWith("]")) {
                 rawHost.substring(1, rawHost.length - 1)
@@ -431,18 +432,27 @@ object LanSyncSettings {
         prefs.edit { removeStatusKeys(this) }
     }
 
+    private fun normalizeLocalRelayUrl(raw: String?): String {
+        val normalized = normalizeRelayUrl(raw)
+        if (normalized.isEmpty()) return ""
+        if (!isLocalRelayUrl(normalized)) {
+            throw IllegalArgumentException("INVALID_RELAY_URL")
+        }
+        return normalized
+    }
+
     internal fun readCachedRelayUrl(prefs: SharedPreferences): String {
         val stored = prefs.getString(KEY_CACHED_RELAY_URL, "").orEmpty()
         if (stored.isBlank()) return ""
         return try {
-            normalizeLanPeerUrl(stored)
+            normalizeLocalRelayUrl(stored)
         } catch (_: IllegalArgumentException) {
             ""
         }
     }
 
     internal fun writeCachedRelayUrl(prefs: SharedPreferences, url: String) {
-        val normalized = normalizeLanPeerUrl(url)
+        val normalized = normalizeLocalRelayUrl(url)
         prefs.edit {
             if (normalized.isEmpty()) {
                 remove(KEY_CACHED_RELAY_URL)

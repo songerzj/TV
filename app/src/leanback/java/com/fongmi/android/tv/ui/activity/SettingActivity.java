@@ -59,6 +59,7 @@ import com.fongmi.android.tv.ui.dialog.SyncplayDialog;
 import com.fongmi.android.tv.ui.dialog.WebDavSyncDialog;
 import com.fongmi.android.tv.sync.WebDavSyncManager;
 import com.fongmi.android.tv.sync.WebDavSyncSettings;
+import com.fongmi.android.tv.sync.lan.LanSyncManager;
 import com.fongmi.android.tv.syncplay.SyncplaySession;
 import com.fongmi.android.tv.ui.dialog.SyncplayControls;
 import com.fongmi.android.tv.ui.dialog.DohDialog;
@@ -108,6 +109,8 @@ public class SettingActivity extends BaseActivity implements ConfigListener, Sit
     private String[] size;
     private String[] mpvAnime4K;
     private final java.util.function.Consumer<SyncplaySession.Status> mSyncplayObserver = this::refreshSyncplayRows;
+    private final Runnable mLanSyncObserver = this::refreshLanSyncRow;
+    private androidx.appcompat.app.AlertDialog mLanSyncDialog;
 
     public static void start(Activity activity) {
         activity.startActivity(new Intent(activity, SettingActivity.class));
@@ -492,7 +495,11 @@ public class SettingActivity extends BaseActivity implements ConfigListener, Sit
                 if (dialog != null) JetStreamDialogDecor.tintButtons(dialog);
             }
             case JetStreamSettingView.KEY_WEBDAV -> JetStreamDialogDecor.tintButtons(WebDavSyncDialog.show(this, this::refreshAppRows));
-            case JetStreamSettingView.KEY_LAN_SYNC -> JetStreamDialogDecor.tintButtons(LanSyncDialog.show(this, this::refreshAppRows));
+            case JetStreamSettingView.KEY_LAN_SYNC -> {
+                dismissLanSyncDialog();
+                mLanSyncDialog = LanSyncDialog.show(this, this::refreshAppRows);
+                JetStreamDialogDecor.tintButtons(mLanSyncDialog);
+            }
             case JetStreamSettingView.KEY_CACHE -> onCache();
             case JetStreamSettingView.KEY_MAINTENANCE -> com.fongmi.android.tv.ui.dialog.MaintenanceDialog.show(this);
             case JetStreamSettingView.KEY_MPV_LOG -> setMpvLog();
@@ -1181,12 +1188,37 @@ public class SettingActivity extends BaseActivity implements ConfigListener, Sit
         super.onStart();
         refreshBrowseRows();
         SyncplaySession.get().observe(mSyncplayObserver);
+        LanSyncManager.get().addStatusListener(mLanSyncObserver);
+        refreshLanSyncRow();
     }
 
     @Override
     protected void onStop() {
+        LanSyncManager.get().removeStatusListener(mLanSyncObserver);
         SyncplaySession.get().removeObserver(mSyncplayObserver);
         super.onStop();
+    }
+
+    private void refreshLanSyncRow() {
+        if (mBinding == null || isFinishing() || isDestroyed()) return;
+        setRowValue(JetStreamSettingView.KEY_LAN_SYNC, LanSyncDialog.statusSummary(this));
+    }
+
+    private void dismissLanSyncDialog() {
+        androidx.appcompat.app.AlertDialog dialog = mLanSyncDialog;
+        mLanSyncDialog = null;
+        if (dialog != null && dialog.isShowing()) {
+            try {
+                dialog.dismiss();
+            } catch (IllegalArgumentException ignored) {
+            }
+        }
+    }
+
+    @Override
+    protected void onDestroy() {
+        dismissLanSyncDialog();
+        super.onDestroy();
     }
 
     private void refreshSyncplayRows(SyncplaySession.Status status) {

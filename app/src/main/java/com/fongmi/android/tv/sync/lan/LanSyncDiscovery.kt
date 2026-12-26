@@ -123,7 +123,7 @@ object LanSyncDiscovery {
                     if (announce.nodeId == selfNodeId) continue
 
                     val node = DiscoveredNode(
-                        baseUrl = formatBaseUrl(senderHost, announce.httpPort),
+                        baseUrl = formatBaseUrl(senderHost, announce.httpPort, announce.scheme),
                         nodeId = announce.nodeId,
                         role = announce.role,
                         name = announce.name,
@@ -349,13 +349,18 @@ object LanSyncDiscovery {
         }
     }
 
-    internal fun formatBaseUrl(hostAddress: String, httpPort: Int): String {
+    internal fun formatBaseUrl(hostAddress: String, httpPort: Int, scheme: String = "http"): String {
+        val normalizedScheme = scheme.lowercase(Locale.ROOT)
         val canonicalHost = if (':' in hostAddress) {
             "[${hostAddress.lowercase(Locale.ROOT)}]"
         } else {
             hostAddress
         }
-        return "http://$canonicalHost:$httpPort"
+        return if (normalizedScheme == "https" && httpPort == 443) {
+            "$normalizedScheme://$canonicalHost"
+        } else {
+            "$normalizedScheme://$canonicalHost:$httpPort"
+        }
     }
 
     internal fun isAllowedScanTarget(address: InetAddress?): Boolean {

@@ -10,10 +10,13 @@ public final class PlaybackReset {
     }
 
     public static void afterError(PlayerManager player, Runnable beforeReset) {
-        Track.delete(player.getKey());
+        String key = player.getKey();
+        if (key != null && !key.isEmpty()) Track.delete(key);
         if (beforeReset != null) beforeReset.run();
         player.resetTrack();
         player.reset();
         player.stop();
+        player.clearMediaItems();
+        player.clear();
     }
 }

@@ -6,7 +6,7 @@ import com.fongmi.android.tv.bean.History;
 import com.fongmi.android.tv.bean.Result;
 import com.fongmi.android.tv.bean.Vod;
 import com.fongmi.android.tv.source.EpisodeTarget;
-import com.fongmi.android.tv.source.EpisodeLabelParser;
+import com.fongmi.android.tv.source.SmartSourceSelector;
 
 import java.util.ArrayList;
 import java.util.HashSet;
@@ -72,7 +72,7 @@ public class VodPlaybackState {
     }
 
     public Integer getMediaSeason() {
-        return media == null ? null : EpisodeLabelParser.parse(media.getName()).season();
+        return media == null ? null : SmartSourceSelector.implicitEpisodeSeason(media);
     }
 
     public void setEpisodeTarget(EpisodeTarget episodeTarget) {

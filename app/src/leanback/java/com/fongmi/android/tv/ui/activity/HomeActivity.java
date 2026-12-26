@@ -1324,6 +1324,7 @@ public class HomeActivity extends BaseActivity implements CustomTitleView.Listen
         }
         if (mPosterHome != null) mPosterHome.resumeKeepShelf();
         if (BrowseExperienceSettings.isHistoryActionsEnabled() && mPresenter.isDelete()) setHistoryDelete(false);
+        LanSyncManager.get().onHistoryScreenResumed();
         mClock.start();
     }
 
@@ -1426,7 +1427,7 @@ public class HomeActivity extends BaseActivity implements CustomTitleView.Listen
         AppDatabase.backup();
         OkHttp.get().clear();
         Source.get().exit();
-        Server.get().stop();
+        if (!isChangingConfigurations()) Server.get().stop();
         super.onDestroy();
     }
 

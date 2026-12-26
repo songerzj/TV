@@ -121,13 +121,18 @@ public final class LibraryDetailActivity extends BaseActivity implements Library
         playbackActive = false;
         fallbackPending = fallbackSeasonChanged = false;
         History returned = result.getData() == null ? null : History.objectFrom(result.getData().getStringExtra("libraryHistory"));
-        if (returned != null && reference.equals(returned.getMediaRef())) history = returned;
-        else {
-            History stored = History.findByMedia(reference);
-            if (stored != null) history = stored;
+        boolean validReturned = LibraryResumePolicy.isValidReturnedHistory(returned, reference);
+        History previousHistory = history;
+        if (validReturned) {
+            history = returned;
+        } else {
+            History stored = findWorkHistory(work, reference, VodConfig.getCid());
+            history = LibraryResumePolicy.acceptReturnedHistory(history, returned, reference, stored);
         }
         int previousSeason = selectedSeason;
-        applyHistorySelection();
+        if (validReturned || (history != null && !LibraryResumePolicy.sameHistorySnapshot(previousHistory, history) && result.getResultCode() != VideoActivity.RESULT_LIBRARY_FAILURE)) {
+            applyHistorySelection();
+        }
         if (previousSeason != selectedSeason) { clearVersions(false); cataloguePositioned = false; catalogPage = 0; episodes = List.of(); }
         configureResources();
         if (result.getResultCode() == VideoActivity.RESULT_LIBRARY_FAILURE) {
@@ -164,10 +169,14 @@ public final class LibraryDetailActivity extends BaseActivity implements Library
                 if (isInactive()) return;
                 playbackActive = false;
                 if (result.getResultCode() == VideoActivity.RESULT_LIBRARY_FAILURE) Notify.show(VideoActivity.libraryFailure(result.getData()));
-                if (versionsUseSourceProgress && versionsSource != null && result.getData() != null) {
-                    History returned = History.objectFrom(result.getData().getStringExtra("libraryHistory"));
-                    if (returned != null && LibraryIdentity.reference(versionsSource, VodConfig.getCid()).equals(returned.getMediaRef())) {
+                if (versionsUseSourceProgress && versionsSource != null) {
+                    History returned = result.getData() == null ? null : History.objectFrom(result.getData().getStringExtra("libraryHistory"));
+                    String sourceRef = LibraryIdentity.reference(versionsSource, VodConfig.getCid());
+                    if (LibraryResumePolicy.isValidReturnedHistory(returned, sourceRef)) {
                         providerProgress = returned;
+                    } else {
+                        History stored = findSourceHistory(versionsSource, VodConfig.getCid());
+                        providerProgress = LibraryResumePolicy.acceptReturnedHistory(providerProgress, returned, sourceRef, stored);
                     }
                 }
                 boolean chooseSource = result.getData() != null && result.getData().getBooleanExtra("librarySelectResources", false);
@@ -202,7 +211,7 @@ public final class LibraryDetailActivity extends BaseActivity implements Library
         originalSource = key == null && !work.getSiteKey().isEmpty() ? work : null;
         reference = LibraryIdentity.reference(work, VodConfig.getCid());
         uiIdentity = reference;
-        history = History.findByMedia(reference);
+        history = findWorkHistory(work, reference, VodConfig.getCid());
         String received = getIntent().getStringExtra("resumeHistory");
         if (received != null) { history = History.objectFrom(received); resumeRequested = true; }
         applyHistorySelection();
@@ -631,6 +640,14 @@ public final class LibraryDetailActivity extends BaseActivity implements Library
         if (isInactive() || versionsSource == null || !LibraryIdentity.sourceKey(versionsSource).equals(LibraryIdentity.sourceKey(loaded.getSource()))) return;
         boolean focusInside = binding.libraryRoot.focusedKey().equals(versionsSourceKey()) || binding.libraryRoot.focusedKey().startsWith("version");
         versionsLoading = false;
+        if (!versionsUseSourceProgress && history == null && loaded.getSource() != null) {
+            History matched = findSourceHistory(loaded.getSource(), VodConfig.getCid());
+            if (LibraryResumePolicy.canAdoptSourceHistory(matched, reference)
+                    && (key == null || LibraryResumePolicy.isPreviousSourceForSeason(loaded.getSource(), matched, selectedSeason))) {
+                history = matched;
+                configureResources();
+            }
+        }
         if (single != null) {
             clearVersions(false);
             resources.beginManualPlayback(loaded.getSource());
@@ -643,6 +660,22 @@ public final class LibraryDetailActivity extends BaseActivity implements Library
                 : versionLine == null ? getString(R.string.library_versions_empty) : "";
         if (focusInside) focusAfterRender(versionEntryKey());
         else publishUi();
+    }
+
+    private static History findSourceHistory(Vod source, int cid) {
+        if (source == null) return null;
+        History byMedia = History.findByMedia(LibraryIdentity.reference(source, cid));
+        if (byMedia != null) return byMedia;
+        return History.findBySource(cid, source.getSiteKey(), source.getId());
+    }
+
+    private static History findWorkHistory(Vod work, String reference, int cid) {
+        History byMedia = History.findByMedia(reference);
+        if (byMedia != null || work == null) return byMedia;
+        if (work.getSourceCandidates().isEmpty()) {
+            return History.findBySource(cid, work.getSiteKey(), work.getId());
+        }
+        return LibraryResumePolicy.findMatchingWorkHistory(work, cid, null, History.getAll(cid));
     }
 
     @Override public void onVersionsFailed(Vod source) {

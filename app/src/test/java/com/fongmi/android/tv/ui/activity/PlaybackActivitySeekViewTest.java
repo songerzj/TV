@@ -104,6 +104,57 @@ public class PlaybackActivitySeekViewTest {
         assertEquals(TimeUnit.MINUTES.toMillis(1), harness.timeBar.keyTimeIncrementMs);
     }
 
+    @Test
+    public void shouldUnbindSeekViewCancelScrubbingAndDisableTimeBarWhenPlayerBecomesIdle() throws Exception {
+        Harness harness = new Harness("site@@@vod-a@@@1", "site@@@vod-a@@@1");
+        harness.controllerState.durationMs = TimeUnit.MINUTES.toMillis(30);
+        harness.controllerState.seekable = true;
+        harness.connectController();
+
+        assertSame(harness.controller, harness.seekView.boundPlayer);
+        assertTrue(harness.timeBar.enabled);
+
+        Method setScrubbing = PlaybackActivity.class.getDeclaredMethod("setScrubbing", boolean.class);
+        setScrubbing.setAccessible(true);
+        setScrubbing.invoke(harness.activity, true);
+        assertTrue(harness.activity.isScrubbing());
+        assertEquals(java.util.List.of(true), harness.activity.scrubbingEvents);
+
+        // Transitioning to STATE_IDLE (refresh / source-switch / error) must unbind SeekView, cancel scrubbing, and disable TimeBar.
+        harness.rawPlayerState = Player.STATE_IDLE;
+        harness.controllerState.playbackState = Player.STATE_IDLE;
+        harness.activity.onEvents(harness.playerManager.rawPlayer, buildEvents(Player.EVENT_PLAYBACK_STATE_CHANGED));
+
+        assertNull("Seek view must unbind when player enters STATE_IDLE", harness.seekView.boundPlayer);
+        assertFalse("TimeBar must be disabled when player enters STATE_IDLE", harness.timeBar.enabled);
+        assertFalse("Scrubbing state must be cleared when player enters STATE_IDLE", harness.activity.isScrubbing());
+        assertEquals(java.util.List.of(true, false), harness.activity.scrubbingEvents);
+
+        // Preparing the next item rebinds cleanly.
+        harness.rawPlayerState = Player.STATE_READY;
+        harness.controllerState.playbackState = Player.STATE_READY;
+        harness.callback.onPrepare();
+        assertSame(harness.controller, harness.seekView.boundPlayer);
+        assertTrue(harness.timeBar.enabled);
+    }
+
+    @Test
+    public void shouldRejectSeekToWhenPlayerCannotSeekAndAllowWhenSeekable() throws Exception {
+        Harness harness = new Harness("site@@@vod-a@@@1", "site@@@vod-a@@@1");
+        harness.controllerState.durationMs = TimeUnit.MINUTES.toMillis(30);
+        harness.controllerState.seekable = true;
+        harness.connectController();
+
+        harness.playerManager.seekable = false;
+        assertFalse(harness.activity.seekTo(10_000L));
+        assertEquals(0, harness.controllerState.seekToCalls);
+
+        harness.playerManager.seekable = true;
+        harness.activity.seekTo(10_000L);
+        assertEquals(1, harness.controllerState.seekToCalls);
+        assertEquals(10_000L, harness.controllerState.lastSeekPositionMs);
+    }
+
     private static final class Harness {
         final StubPlayerManager playerManager;
         final RecordingTimeBar timeBar = new RecordingTimeBar();
@@ -114,11 +165,13 @@ public class PlaybackActivitySeekViewTest {
         final TestPlaybackActivity activity;
         final PlaybackService.PlayerCallback callback;
         final Runnable bindingCallback;
+        int rawPlayerState = Player.STATE_READY;
 
         Harness(String activityKey, @Nullable String initialPlayerKey) throws Exception {
             playerManager = allocate(StubPlayerManager.class);
             playerManager.key = initialPlayerKey;
-            playerManager.rawPlayer = createRawPlayer();
+            playerManager.seekable = true;
+            playerManager.rawPlayer = createRawPlayer(() -> rawPlayerState);
 
             seekView = allocate(RecordingSeekView.class);
             seekView.timeBar = timeBar;
@@ -142,6 +195,9 @@ public class PlaybackActivitySeekViewTest {
     private static final class ControllerState {
         long durationMs = C.TIME_UNSET;
         boolean seekable;
+        int playbackState = Player.STATE_READY;
+        int seekToCalls;
+        long lastSeekPositionMs = C.TIME_UNSET;
     }
 
     private static MediaController createMediaController(ControllerState state) throws Exception {
@@ -154,6 +210,14 @@ public class PlaybackActivitySeekViewTest {
                     return true;
                 case "getDuration":
                     return state.durationMs;
+                case "getPlaybackState":
+                    return state.playbackState;
+                case "seekTo":
+                    state.seekToCalls++;
+                    if (args != null && args.length > 0 && args[0] instanceof Long) {
+                        state.lastSeekPositionMs = (Long) args[0];
+                    }
+                    return null;
                 case "getAvailableCommands":
                     return buildCommands(state.seekable);
                 default:
@@ -163,6 +227,26 @@ public class PlaybackActivitySeekViewTest {
         set(controller, MediaController.class, "impl", impl);
         set(controller, MediaController.class, "applicationHandler", new Handler());
         return controller;
+    }
+
+    private static Player.Events buildEvents(int... eventIds) throws Exception {
+        androidx.media3.common.FlagSet.Builder builder = new androidx.media3.common.FlagSet.Builder();
+        androidx.media3.common.FlagSet flagSet = builder.build();
+        java.util.Set<Integer> allowed = new java.util.HashSet<>();
+        for (int id : eventIds) allowed.add(id);
+        android.util.SparseBooleanArray flags = new android.util.SparseBooleanArray() {
+            @Override
+            public boolean get(int key) {
+                return allowed.contains(key);
+            }
+
+            @Override
+            public boolean get(int key, boolean valueIfKeyNotFound) {
+                return allowed.contains(key) || valueIfKeyNotFound;
+            }
+        };
+        set(flagSet, androidx.media3.common.FlagSet.class, "flags", flags);
+        return new Player.Events(flagSet);
     }
 
     private static Player.Commands buildCommands(boolean seekable) throws Exception {
@@ -183,13 +267,13 @@ public class PlaybackActivitySeekViewTest {
         return commands;
     }
 
-    private static Player createRawPlayer() {
+    private static Player createRawPlayer(java.util.function.IntSupplier playbackState) {
         return (Player) Proxy.newProxyInstance(Player.class.getClassLoader(), new Class<?>[]{Player.class}, (proxy, method, args) -> {
             switch (method.getName()) {
                 case "getPlaybackState":
-                    return Player.STATE_READY;
+                    return playbackState.getAsInt();
                 case "isPlaying":
-                    return true;
+                    return playbackState.getAsInt() == Player.STATE_READY;
                 case "getVideoSize":
                     return VideoSize.UNKNOWN;
                 default:
@@ -214,6 +298,7 @@ public class PlaybackActivitySeekViewTest {
     private static class StubPlayerManager extends PlayerManager {
         String key;
         Player rawPlayer;
+        boolean seekable;
 
         StubPlayerManager() {
             super(null);
@@ -235,8 +320,18 @@ public class PlaybackActivitySeekViewTest {
         }
 
         @Override
+        public boolean canSeek() {
+            return seekable;
+        }
+
+        @Override
         public long getPosition() {
             return 0L;
+        }
+
+        @Override
+        public long getDuration() {
+            return TimeUnit.MINUTES.toMillis(30);
         }
 
         @Override
@@ -345,6 +440,7 @@ public class PlaybackActivitySeekViewTest {
         final RecordingSeekView seekView;
         final StubPlayerView playerView;
         final Intent intent = new Intent();
+        final java.util.List<Boolean> scrubbingEvents = new java.util.ArrayList<>();
         private MutableLifecycle lifecycle;
 
         TestPlaybackActivity(String playbackKey, StubPlayerManager playerManager, RecordingSeekView seekView, StubPlayerView playerView) {
@@ -353,6 +449,11 @@ public class PlaybackActivitySeekViewTest {
             this.seekView = seekView;
             this.playerView = playerView;
             ((MutableLifecycle) getLifecycle()).state = Lifecycle.State.STARTED;
+        }
+
+        @Override
+        protected void onScrubbingChanged(boolean scrubbing) {
+            scrubbingEvents.add(scrubbing);
         }
 
         @Override

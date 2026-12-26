@@ -5,13 +5,24 @@ import com.fongmi.android.tv.utils.Task;
 import com.github.catvod.Proxy;
 import com.github.catvod.utils.Util;
 
+import java.util.concurrent.Executor;
+
 public class Server {
 
+    private final Executor stopExecutor;
     private volatile PlaybackService service;
     private volatile Nano nano;
 
     private static class Loader {
         static volatile Server INSTANCE = new Server();
+    }
+
+    Server() {
+        this(Task::execute);
+    }
+
+    Server(Executor stopExecutor) {
+        this.stopExecutor = stopExecutor;
     }
 
     public static Server get() {
@@ -51,7 +62,7 @@ public class Server {
         for (int i = 9978; i < 9999; i++) {
             try {
                 nano = new Nano(i);
-                nano.start(500);
+                nano.start(5000);
                 Proxy.set(i);
                 break;
             } catch (Throwable e) {
@@ -61,10 +72,14 @@ public class Server {
     }
 
     public void stop() {
-        Task.execute(() -> {
-            if (nano != null) nano.stop();
+        final Nano target;
+        synchronized (this) {
+            target = nano;
             service = null;
             nano = null;
-        });
+        }
+        if (target != null) {
+            stopExecutor.execute(target::stop);
+        }
     }
 }
