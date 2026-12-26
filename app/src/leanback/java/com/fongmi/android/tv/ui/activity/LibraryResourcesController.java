@@ -16,6 +16,7 @@ import com.fongmi.android.tv.model.DiscoverSourceSearch;
 import com.fongmi.android.tv.setting.PosterSourcePrioritySetting;
 import com.fongmi.android.tv.source.EpisodeTarget;
 import com.fongmi.android.tv.source.LibraryIdentity;
+import com.fongmi.android.tv.source.LibraryResumePolicy;
 import com.fongmi.android.tv.source.LibrarySourceMatcher;
 import com.fongmi.android.tv.source.LibrarySourceVersions;
 import com.fongmi.android.tv.source.MediaMatcher;
@@ -105,7 +106,9 @@ final class LibraryResourcesController {
         previousSite = history == null ? "" : history.getSiteKey();
         previousId = history == null ? "" : history.getVodId();
         originalKey = original == null ? "" : LibraryIdentity.sourceKey(original);
-        sources.entrySet().removeIf(entry -> !entry.getKey().equals(originalKey) && !matchesCatalog(LibrarySourceMatcher.prepareSource(entry.getValue())));
+        sources.entrySet().removeIf(entry -> !entry.getKey().equals(originalKey)
+                && !LibraryResumePolicy.isPreviousSourceForSeason(entry.getValue(), this.history, this.season)
+                && !matchesCatalog(LibrarySourceMatcher.prepareSource(entry.getValue())));
         if (differentWork) conflictingSeasonSites.clear();
         if (differentWork || differentCatalog) {
             sourceSeasons.values().removeIf(entry -> work.missingSourceSeason(LibrarySourceMatcher.prepareSource(entry.source()), catalogSeasons) == 0);
@@ -412,7 +415,7 @@ final class LibraryResourcesController {
                 .thenComparingInt(source -> configuredOrder.getOrDefault(source.getSiteKey(), Integer.MAX_VALUE))
                 .thenComparing(LibraryIdentity::sourceKey)).orElse(null);
         if (best != null) attempt(best, false);
-        else if (!running) selectionFailed(null);
+        else if (!running) selectionFailed(null, false);
     }
 
     private void attempt(Vod candidate, boolean manual) {
@@ -444,7 +447,7 @@ final class LibraryResourcesController {
             SmartSourceSelector.FlagSelection selection = resolved.selection();
             if (selection == null) {
                 if (resolved.matchedWork() && !selected.getFlags().isEmpty()) failure.noMatchingFile();
-                if (manual) selectionFailed(selected);
+                if (manual) selectionFailed(selected, true);
                 else attemptNext();
             } else {
                 boolean preview = preparing;
@@ -464,7 +467,7 @@ final class LibraryResourcesController {
                 return;
             }
             failure.requestFailed(problem);
-            if (manual) selectionFailed(candidate);
+            if (manual) selectionFailed(candidate, true);
             else attemptNext();
         })), MoreExecutors.directExecutor());
     }
@@ -480,20 +483,19 @@ final class LibraryResourcesController {
         return item;
     }
 
-    private static SmartSourceSelector.FlagSelection find(Vod source, boolean movie, EpisodeTarget target,
-                                                         boolean previous, History history, Integer season) {
-        String flagName = previous ? history.getVodFlag() : "";
+    static SmartSourceSelector.FlagSelection find(Vod source, boolean movie, EpisodeTarget target,
+                                                  boolean previous, History history, Integer season) {
+        String flagName = previous && history != null ? history.getVodFlag() : "";
+        if (previous && history != null) {
+            SmartSourceSelector.FlagSelection resumed = LibraryResumePolicy.selectSavedEpisode(source, history, movie, target, season);
+            if (resumed != null) return resumed;
+        }
         if (movie || target == null) {
-            return SmartSourceSelector.selectMovie(source, previous ? history.getEpisodeUrl() : "", flagName);
+            return SmartSourceSelector.selectMovie(source, previous && history != null ? history.getEpisodeUrl() : "", flagName);
         }
         Integer sourceSeason = SmartSourceSelector.implicitEpisodeSeason(source);
         List<Flag> flags = new ArrayList<>(source.getFlags());
         flags.sort(Comparator.comparingInt(flag -> flag.getFlag().equals(flagName) ? 0 : 1));
-        if (previous && java.util.Objects.equals(history.getMediaSeason(), season)
-                && java.util.Objects.equals(history.getMediaEpisode(), target.getNumber())) {
-            SmartSourceSelector.FlagSelection saved = SmartSourceSelector.selectExplicitEpisode(source, history.getEpisodeUrl(), flagName);
-            if (saved != null && target.matches(saved.episode(), sourceSeason)) return saved;
-        }
         for (Flag flag : flags) {
             Episode episode = SmartSourceSelector.findEpisode(flag, target, sourceSeason);
             if (episode != null) return new SmartSourceSelector.FlagSelection(flag, episode, 0, flag.getEpisodes().size());
@@ -516,10 +518,11 @@ final class LibraryResourcesController {
         if (!preview) listener.onSelectionFailed(null, failure.firstPlaybackMessage(), failure.selectionMessage(true, error, movie));
     }
 
-    private void selectionFailed(Vod source) {
+    private void selectionFailed(Vod source, boolean manual) {
         boolean preview = preparing;
         finishSelection();
-        if (!preview) listener.onSelectionFailed(source, failure.firstPlaybackMessage(), failure.selectionMessage(searchTimedOut, error, movie));
+        if (!preview) listener.onSelectionFailed(source, failure.firstPlaybackMessage(),
+                failure.selectionMessage(!manual && searchTimedOut, !manual && error, movie));
     }
 
     private void finishSelection() { selecting = preparing = false; App.removeCallbacks(selectionTimeout); }

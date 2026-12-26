@@ -18,7 +18,7 @@ class LibrarySourceVersions private constructor(
     class Line(val key: String, val flag: Flag, val files: List<File>, val initialFile: File)
 
     fun progress(flag: Flag, episode: Episode): History? =
-        previous?.takeIf { it.vodFlag == flag.flag && it.episodeUrl == episode.url }
+        previous?.takeIf { LibraryResumePolicy.matchesFlagAndEpisode(it, source, flag, episode) }
 
     companion object {
         private val extension = Regex("(?i)\\.(?:mkv|mp4|m4v|avi|mov|wmv|ts|m2ts|webm|strm)$")
@@ -66,13 +66,20 @@ class LibrarySourceVersions private constructor(
                 if (files.isEmpty()) null else {
                     val requestedFile = if (requested != null && flag === requested.flag())
                         files.firstOrNull { it.episode === requested.episode() } else null
-                    val initial = requestedFile ?: files.firstOrNull { previous != null && it.episode.url == previous.episodeUrl }
+                    val initial = requestedFile
+                        ?: files.firstOrNull { previous != null && LibraryResumePolicy.matchesFlagAndEpisode(previous, source, flag, it.episode) }
+                        ?: files.firstOrNull { previous != null && previous.episodeUrl.isNotEmpty() && it.episode.url == previous.episodeUrl }
                         ?: files.firstOrNull { target?.matches(it.episode, season) == true }
                         ?: files.first()
                     Line("versionLine:$sourceKey:$lineIndex", flag, files, initial)
                 }
             }
-            val savedLines = lines.filter { line -> previous != null && line.files.any { it.episode.url == previous.episodeUrl } }
+            val savedLines = lines.filter { line ->
+                previous != null && line.files.any {
+                    LibraryResumePolicy.matchesFlagAndEpisode(previous, source, line.flag, it.episode)
+                        || (previous.episodeUrl.isNotEmpty() && it.episode.url == previous.episodeUrl)
+                }
+            }
             val initial = lines.firstOrNull { it.flag === requested?.flag() }
                 ?: savedLines.firstOrNull { it.flag.flag == previous?.vodFlag } ?: savedLines.firstOrNull()
                 ?: lines.firstOrNull { line -> line.files.any { target?.matches(it.episode, season) == true } }

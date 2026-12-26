@@ -100,6 +100,54 @@ class LibrarySourceVersionsTest {
         assertTrue(file.subtitle.isEmpty())
     }
 
+    @Test fun shouldFocusSavedLineFileAndPreserveProgressWhenSyncedHistoryClearsEpisodeUrl() {
+        val source = source(
+            line("UC", "第1集" to "uc-1", "第5集" to "uc-5"),
+            line("夸克", "第1集" to "quark-1", "第5集" to "quark-5", "第6集" to "quark-6")
+        )
+        val synced = History().apply {
+            key = "fixture@@@work@@@1"
+            vodFlag = "夸克"
+            vodRemarks = "第5集"
+            episodeUrl = ""
+            position = 1_234_000L
+            duration = 2_700_000L
+        }
+        val versions = LibrarySourceVersions.create(source, null, synced)
+        assertEquals("夸克", versions.initialLine!!.flag.flag)
+        assertEquals("quark-5", versions.initialLine!!.initialFile.episode.url)
+
+        val quarkLine = versions.initialLine!!
+        val ep5 = quarkLine.files.first { it.episode.url == "quark-5" }.episode
+        val ep6 = quarkLine.files.first { it.episode.url == "quark-6" }.episode
+        val progress5 = versions.progress(quarkLine.flag, ep5)
+        assertNotNull(progress5)
+        assertEquals(1_234_000L, progress5!!.position)
+        assertNull(versions.progress(quarkLine.flag, ep6))
+    }
+
+    @Test fun shouldPreserveProgressWhenCloudDriveRefreshesSignedEpisodeUrl() {
+        val ep5Name = "[1.4GB]05.4k.mp4【S01/4k】"
+        val ep6Name = "[1.4GB]06.4k.mp4【S01/4k】"
+        val source = source(
+            line("UC原画", ep5Name to "fresh-signed-5", ep6Name to "fresh-signed-6")
+        )
+        val saved = History().apply {
+            key = "fixture@@@work@@@1"
+            vodFlag = "UC原画"
+            vodRemarks = ep5Name
+            episodeUrl = "expired-signed-5"
+            position = 900_000L
+            duration = 2_700_000L
+        }
+        val versions = LibrarySourceVersions.create(source, null, saved)
+        assertEquals("UC原画", versions.initialLine!!.flag.flag)
+        assertEquals("fresh-signed-5", versions.initialLine!!.initialFile.episode.url)
+        val line = versions.initialLine!!
+        assertEquals(900_000L, versions.progress(line.flag, line.files[0].episode)?.position)
+        assertNull(versions.progress(line.flag, line.files[1].episode))
+    }
+
     private fun line(name: String, vararg files: Pair<String, String>) = Flag(name).apply {
         episodes.addAll(files.map { Episode.create(it.first, it.second) })
     }

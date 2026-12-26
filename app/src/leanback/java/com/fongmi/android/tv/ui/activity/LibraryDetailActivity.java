@@ -39,6 +39,7 @@ import com.fongmi.android.tv.source.EpisodeLabel;
 import com.fongmi.android.tv.model.SiteViewModel;
 import com.fongmi.android.tv.source.EpisodeTarget;
 import com.fongmi.android.tv.source.LibraryIdentity;
+import com.fongmi.android.tv.source.LibraryResumePolicy;
 import com.fongmi.android.tv.source.LibrarySourceMatcher;
 import com.fongmi.android.tv.source.LibrarySourceVersions;
 import com.fongmi.android.tv.source.SmartSourceSelector;
@@ -126,8 +127,7 @@ public final class LibraryDetailActivity extends BaseActivity implements Library
             if (stored != null) history = stored;
         }
         int previousSeason = selectedSeason;
-        if (history != null && history.getMediaSeason() != null) selectedSeason = history.getMediaSeason();
-        if (history != null) selectedEpisode = history.getMediaEpisode();
+        applyHistorySelection();
         if (previousSeason != selectedSeason) { clearVersions(false); cataloguePositioned = false; catalogPage = 0; episodes = List.of(); }
         configureResources();
         if (result.getResultCode() == VideoActivity.RESULT_LIBRARY_FAILURE) {
@@ -205,8 +205,7 @@ public final class LibraryDetailActivity extends BaseActivity implements Library
         history = History.findByMedia(reference);
         String received = getIntent().getStringExtra("resumeHistory");
         if (received != null) { history = History.objectFrom(received); resumeRequested = true; }
-        if (history != null && history.getMediaSeason() != null) selectedSeason = history.getMediaSeason();
-        if (history != null) selectedEpisode = history.getMediaEpisode();
+        applyHistorySelection();
         if (saved != null) {
             selectedSeason = saved.getInt("season", selectedSeason);
             selectedEpisode = saved.containsKey("episode") ? saved.getInt("episode") : selectedEpisode;
@@ -220,7 +219,7 @@ public final class LibraryDetailActivity extends BaseActivity implements Library
         resources = new LibraryResourcesController(this);
         List<Vod> seeded = new ArrayList<>(work.getSourceCandidates());
         if (key == null && !work.getSiteKey().isEmpty()) seeded.add(0, work);
-        if (resumeRequested && history != null) {
+        if (history != null && !history.getSiteKey().isEmpty() && !history.getVodId().isEmpty()) {
             Vod previous = new Vod();
             previous.setName(work.getName()); previous.setPic(work.getPic()); previous.setId(history.getVodId());
             previous.setTypeName(work.getTypeName()); previous.setSite(VodConfig.get().getSite(history.getSiteKey()));
@@ -359,8 +358,9 @@ public final class LibraryDetailActivity extends BaseActivity implements Library
         state.metadata = String.join(" · ", facts); state.seriesStatus = seriesStatus();
         if (metadata != null && !metadata.detail().getRating().isEmpty()) state.ratings = List.of(new LibraryDetailBadge("TMDB", metadata.detail().getRating()));
         state.kept = keptState; state.followable = followable(); state.selecting = pendingAutoplay || resources.isSelecting() && !versionsUseSourceProgress;
+        Integer historyEpisode = LibraryResumePolicy.resolveEpisodeNumber(history);
         boolean resume = history != null && history.getPosition() > 0 && (state.movie || selectedEpisode == null
-                || Objects.equals(history.getMediaSeason(), selectedSeason) && Objects.equals(history.getMediaEpisode(), selectedEpisode));
+                || LibraryResumePolicy.matchesCoordinate(history, selectedSeason, selectedEpisode));
         boolean browseFolder = resourceValues.isEmpty() && !sourceFolders.isEmpty();
         state.playLabel = getString(state.selecting ? R.string.library_cancel_playback
                 : browseFolder ? R.string.library_browse_source_folders
@@ -369,9 +369,16 @@ public final class LibraryDetailActivity extends BaseActivity implements Library
         state.playEnabled = state.selecting || sourceSearching || !resourceValues.isEmpty() || browseFolder;
         if (resume) {
             String position = com.fongmi.android.tv.utils.Util.timeMs(history.getPosition());
-            int season = history.getMediaSeason() == null ? selectedSeason : history.getMediaSeason();
+            Integer resolvedSeason = LibraryResumePolicy.resolveSeason(history);
+            int season = resolvedSeason == null ? selectedSeason : resolvedSeason;
             String seasonLabel = getString(season == 0 ? R.string.library_specials : R.string.library_season, season);
-            state.playHint = !state.movie && history.getMediaEpisode() != null ? getString(R.string.library_detail_resume_episode_hint, seasonLabel, history.getMediaEpisode(), position) : position;
+            if (!state.movie && historyEpisode != null) {
+                state.playHint = getString(R.string.library_detail_resume_episode_hint, seasonLabel, historyEpisode, position);
+            } else if (!state.movie && !history.getVodRemarks().isEmpty()) {
+                state.playHint = history.getVodRemarks() + " · " + position;
+            } else {
+                state.playHint = position;
+            }
         } else if (!state.movie && key != null) state.playHint = getString(R.string.library_detail_episode_hint,
                 getString(selectedSeason == 0 ? R.string.library_specials : R.string.library_season, selectedSeason), selectedEpisode == null ? 1 : selectedEpisode);
         bindEpisodeState(state); bindResourceState(state); bindVersionState(state);
@@ -430,7 +437,7 @@ public final class LibraryDetailActivity extends BaseActivity implements Library
             caption.add(getString(R.string.library_episode, item.number()));
             if (item.runtime() > 0) caption.add(getString(R.string.library_minutes, item.runtime()));
             boolean future = !item.airDate().isEmpty() && item.airDate().compareTo(LocalDate.now().toString()) > 0;
-            boolean watched = history != null && Objects.equals(history.getMediaSeason(), item.season()) && Objects.equals(history.getMediaEpisode(), item.number());
+            boolean watched = LibraryResumePolicy.matchesCoordinate(history, item.season(), item.number());
             float progress = watched && history.getDuration() > 0 ? Math.min(1f, (float) history.getPosition() / history.getDuration()) : 0f;
             items.add(new LibraryDetailItem(episodeKey(item), item.name().trim(), String.join(" · ", caption), item.overview(),
                     item.still().isEmpty() ? work.getBackdrop() : item.still(), future ? getString(R.string.library_airing) : "", item.number() == (selectedEpisode == null ? 1 : selectedEpisode), true, progress, item.airDate()));
@@ -445,7 +452,7 @@ public final class LibraryDetailActivity extends BaseActivity implements Library
         boolean resumePage = originalFlag.isEmpty() && history != null && originalPage == 0;
         if (originalFlag.isEmpty() && history != null) originalFlag = history.getVodFlag();
         Flag flag = flags.stream().filter(item -> item.getFlag().equals(originalFlag)).findFirst().orElse(flags.get(0));
-        if (resumePage) for (int i = 0; i < flag.getEpisodes().size(); i++) if (flag.getEpisodes().get(i).getUrl().equals(history.getEpisodeUrl())) { originalPage = i / ORIGINAL_PAGE_SIZE; break; }
+        if (resumePage) for (int i = 0; i < flag.getEpisodes().size(); i++) if (LibraryResumePolicy.matchesFlagAndEpisode(history, originalSource, flag, flag.getEpisodes().get(i))) { originalPage = i / ORIGINAL_PAGE_SIZE; break; }
         originalFlag = flag.getFlag(); state.seasonLabel = displaySourceName(flag.getShow(), flag.getFlag());
         int count = flag.getEpisodes().size(); originalPage = Math.min(originalPage, (count - 1) / ORIGINAL_PAGE_SIZE);
         state.episodeStatus = (originalPage * ORIGINAL_PAGE_SIZE + 1) + "–" + Math.min(count, (originalPage + 1) * ORIGINAL_PAGE_SIZE) + " / " + count;
@@ -457,7 +464,7 @@ public final class LibraryDetailActivity extends BaseActivity implements Library
         }
         List<LibraryDetailItem> items = new ArrayList<>();
         for (Episode item : flag.getEpisodes().subList(originalPage * ORIGINAL_PAGE_SIZE, Math.min(count, (originalPage + 1) * ORIGINAL_PAGE_SIZE))) {
-            boolean watched = history != null && item.getUrl().equals(history.getEpisodeUrl()) && flag.getFlag().equals(history.getVodFlag());
+            boolean watched = LibraryResumePolicy.matchesFlagAndEpisode(history, originalSource, flag, item);
             float progress = watched && history.getDuration() > 0 ? Math.min(1f, (float) history.getPosition() / history.getDuration()) : 0f;
             items.add(new LibraryDetailItem(originalKey(flag, item), item.getName(), displaySourceName(flag.getShow(), flag.getFlag()), "", "", "", watched, true, progress));
         }
@@ -663,7 +670,7 @@ public final class LibraryDetailActivity extends BaseActivity implements Library
         playbackActive = true;
         String sourceRef = LibraryIdentity.reference(source, VodConfig.getCid());
         History progress = providerProgress == null ? versions.progress(flag, episode)
-                : providerProgress.getEpisodeUrl().equals(episode.getUrl()) && providerProgress.getVodFlag().equals(flag.getFlag()) ? providerProgress : null;
+                : LibraryResumePolicy.matchesFlagAndEpisode(providerProgress, source, flag, episode) ? providerProgress : null;
         providerPlayer.launch(VideoActivity.libraryIntent(this, source, sourceRef, null, null, flag, episode, progress));
     }
 
@@ -775,7 +782,7 @@ public final class LibraryDetailActivity extends BaseActivity implements Library
             if (flag == null) return;
             List<Episode> values = List.copyOf(flag.getEpisodes());
             int current = 0;
-            if (history != null) for (int i = 0; i < values.size(); i++) if (values.get(i).getUrl().equals(history.getEpisodeUrl())) current = i;
+            if (history != null) for (int i = 0; i < values.size(); i++) if (LibraryResumePolicy.matchesFlagAndEpisode(history, originalSource, flag, values.get(i))) { current = i; break; }
             VodSelectionDialog.show(this, getString(R.string.library_all_episodes), values.size(), current,
                     position -> values.get(position).getName(), position -> {
                         if (isInactive()) return;
@@ -905,10 +912,18 @@ public final class LibraryDetailActivity extends BaseActivity implements Library
     }
 
 
+    private void applyHistorySelection() {
+        if (history == null) return;
+        Integer resumeSeason = LibraryResumePolicy.resolveSeason(history);
+        if (resumeSeason != null) selectedSeason = resumeSeason;
+        selectedEpisode = key != null ? LibraryResumePolicy.resolveEpisodeNumber(history) : history.getMediaEpisode();
+    }
+
     private boolean movie() {
         if (key != null) return key.isMovie();
         MediaIdentity.Kind kind = MediaMatcher.kind(work.getTypeName());
         if (kind != MediaIdentity.Kind.UNKNOWN) return kind == MediaIdentity.Kind.MOVIE;
+        if (work.getFlags().isEmpty()) return !LibraryResumePolicy.impliesSeries(history);
         return work.getFlags().stream().flatMap(flag -> flag.getEpisodes().stream()).noneMatch(episode ->
                 !episode.isGeneratedLabel() && episode.getLabel().isApiSafe());
     }
@@ -971,6 +986,7 @@ public final class LibraryDetailActivity extends BaseActivity implements Library
                             linkOriginalKeep(); updateKeep();
                             History linked = History.findByMedia(reference);
                             if (linked != null) history = linked;
+                            applyHistorySelection();
                             metadata = null; loadMetadata();
                         }
                     }
@@ -978,7 +994,11 @@ public final class LibraryDetailActivity extends BaseActivity implements Library
                 });
                 if (!originalSource.getFlags().isEmpty()) renderOriginalEpisodes(originalSource);
             }
-            if (resumeRequested) { resumeRequested = false; play(work, "play"); }
+            if (resumeRequested) {
+                resumeRequested = false;
+                Vod targetSource = work.getSiteKey().isEmpty() || LibraryResumePolicy.canFallbackAcrossSites(history) ? null : work;
+                play(targetSource, "play");
+            }
         }
     }
 
@@ -1035,9 +1055,10 @@ public final class LibraryDetailActivity extends BaseActivity implements Library
 
     private EpisodeTarget episodeTarget(boolean updateSelection) {
         if (movie()) return null;
-        if (key == null && selectedEpisode == null && history != null && !history.getEpisodeUrl().isEmpty()) {
+        if (key == null && selectedEpisode == null && LibraryResumePolicy.hasSavedEpisode(history)) {
             if (updateSelection) originalEpisodeSelection = true;
-            return EpisodeTarget.of(history.getEpisode(), originalSource == null ? null : MediaMatcher.identity(originalSource).getSeason());
+            Integer sourceSeason = originalSource == null ? null : MediaMatcher.identity(originalSource).getSeason();
+            return EpisodeTarget.of(history.getEpisode(), sourceSeason != null ? sourceSeason : LibraryResumePolicy.resolveSeason(history));
         }
         int number = selectedEpisode == null ? 1 : selectedEpisode;
         if (updateSelection) selectedEpisode = number;
@@ -1056,7 +1077,7 @@ public final class LibraryDetailActivity extends BaseActivity implements Library
             LibraryMedia.Episode current = episodes.stream().filter(episode -> episode.number() == (focusedEpisode != null ? focusedEpisode : selectedEpisode == null ? 1 : selectedEpisode)).findFirst().orElse(null);
             if (current == null || !current.airDate().isEmpty() && current.airDate().compareTo(LocalDate.now().toString()) > 0) return;
         }
-        if (!movie() && key == null && selectedEpisode == null && (history == null || history.getEpisodeUrl().isEmpty())) return;
+        if (!movie() && key == null && selectedEpisode == null && !LibraryResumePolicy.hasSavedEpisode(history)) return;
         EpisodeTarget target = preparationTarget();
         resources.prepare(target);
     }
@@ -1096,8 +1117,8 @@ public final class LibraryDetailActivity extends BaseActivity implements Library
         playingSource = source;
         pendingAutoplay = fallbackPending = fallbackSeasonChanged = false;
         playbackActive = identityLocked = true;
-        Integer playSeason = movie() ? null : selectedSeason;
-        Integer playNumber = movie() ? null : selectedEpisode;
+        Integer playSeason = key == null || movie() || selectedEpisode == null ? null : selectedSeason;
+        Integer playNumber = key == null || movie() || selectedEpisode == null ? null : selectedEpisode;
         if (originalEpisodeSelection) {
             EpisodeLabel label = episode.getLabel();
             Integer rawSeason = label.season() == null ? com.fongmi.android.tv.source.SmartSourceSelector.implicitEpisodeSeason(source) : label.season();
@@ -1106,11 +1127,9 @@ public final class LibraryDetailActivity extends BaseActivity implements Library
             playSeason = confirmed ? selectedSeason : null;
             playNumber = confirmed ? selectedEpisode : null;
         }
-        History incoming = history;
-        if (incoming != null && (!Objects.equals(incoming.getMediaSeason(), playSeason)
-                || !Objects.equals(incoming.getMediaEpisode(), playNumber))) incoming = null;
-        if (incoming != null && originalEpisodeSelection && (!source.getSiteKey().equals(incoming.getSiteKey())
-                || !source.getId().equals(incoming.getVodId()) || !episode.getUrl().equals(incoming.getEpisodeUrl()))) incoming = null;
+        History incoming = LibraryResumePolicy.resolveProgress(
+                history, source, flag, episode, playSeason, playNumber, originalEpisodeSelection, manualPlayback
+        );
         Intent intent = VideoActivity.libraryIntent(this, source, reference, playSeason, playNumber, flag, episode, incoming);
         String token = linkPrefetch.handoff(reference, source, flag, episode);
         if (!token.isEmpty()) intent.putExtra("libraryPrefetch", token);
