@@ -114,9 +114,9 @@ jobs:
             echo "$KEYSTORE_BASE64" | base64 --decode > release.jks
             echo "USED_TEMP_SIGNING=false" >> "$GITHUB_ENV"
           elif [ "$ALLOW_TEMP_SIGNING" = "true" ]; then
-            KEY_ALIAS="temp-release"
-            STORE_PASSWORD="temp-release-pass"
-            KEY_PASSWORD="temp-release-pass"
+            export KEY_ALIAS="temp-release"
+            export STORE_PASSWORD="temp-release-pass"
+            export KEY_PASSWORD="temp-release-pass"
             keytool -genkeypair -noprompt \
               -keystore release.jks \
               -storetype PKCS12 \
@@ -130,16 +130,66 @@ jobs:
             echo "::error::Missing Android signing secrets. Configure KEYSTORE_BASE64, KEY_ALIAS, STORE_PASSWORD (and optional KEY_PASSWORD) in Settings -> Secrets and variables -> Actions." >&2
             exit 1
           fi
-          {
-            echo "storeFile=../release.jks"
-            echo "keyAlias=$KEY_ALIAS"
-            echo "keyPassword=$KEY_PASSWORD"
-            echo "storePassword=$STORE_PASSWORD"
-          } > local.properties
-          if [ -n "$TMDB_API_KEY" ]; then echo "tmdbApiKey=$TMDB_API_KEY" >> local.properties; fi
-          if [ -n "$TRAKT_CLIENT_ID" ]; then echo "traktClientId=$TRAKT_CLIENT_ID" >> local.properties; fi
-          if [ -n "$ASSRT_API_TOKEN" ]; then echo "assrtApiToken=$ASSRT_API_TOKEN" >> local.properties; fi
-          if [ -n "$TMDB_LOGO_SIZE" ]; then echo "tmdbLogoSize=$TMDB_LOGO_SIZE" >> local.properties; fi
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+
+          def escape_prop(value: str) -> str:
+              out = []
+              leading = True
+              for ch in value:
+                  if ch == "\\":
+                      out.append("\\\\")
+                      leading = False
+                  elif ch == "\t":
+                      out.append("\\t")
+                      leading = False
+                  elif ch == "\n":
+                      out.append("\\n")
+                      leading = False
+                  elif ch == "\r":
+                      out.append("\\r")
+                      leading = False
+                  elif ch == "\f":
+                      out.append("\\f")
+                      leading = False
+                  elif ch in ("=", ":", "#", "!"):
+                      out.append("\\" + ch)
+                      leading = False
+                  elif ch == " " and leading:
+                      out.append("\\ ")
+                  elif ord(ch) < 0x20 or ord(ch) > 0x7E:
+                      raw_u16 = ch.encode("utf-16-be")
+                      for i in range(0, len(raw_u16), 2):
+                          code_unit = int.from_bytes(raw_u16[i : i + 2], "big")
+                          out.append(f"\\u{code_unit:04x}")
+                      leading = False
+                  else:
+                      out.append(ch)
+                      leading = False
+              return "".join(out)
+
+          entries = [
+              ("storeFile", "../release.jks"),
+              ("keyAlias", os.environ["KEY_ALIAS"]),
+              ("keyPassword", os.environ["KEY_PASSWORD"]),
+              ("storePassword", os.environ["STORE_PASSWORD"]),
+          ]
+          for prop, env_name in (
+              ("tmdbApiKey", "TMDB_API_KEY"),
+              ("traktClientId", "TRAKT_CLIENT_ID"),
+              ("assrtApiToken", "ASSRT_API_TOKEN"),
+              ("tmdbLogoSize", "TMDB_LOGO_SIZE"),
+          ):
+              val = os.environ.get(env_name, "")
+              if val:
+                  entries.append((prop, val))
+
+          Path("local.properties").write_text(
+              "\n".join(f"{k}={escape_prop(v)}" for k, v in entries) + "\n",
+              encoding="ascii",
+          )
+          PY
 
       - name: Grant gradlew permission
         run: chmod +x ./gradlew
@@ -170,6 +220,7 @@ jobs:
         run: |
           python3 -m unittest discover -s tools/tests -p 'test_ota_release.py'
           APKSIGNER="$(find "${ANDROID_HOME}/build-tools" -name apksigner | sort -V | tail -n 1)"
+          test -x "$APKSIGNER"
           if [ "$ARM64_ONLY" = "true" ] || [ "$USED_TEMP_SIGNING" = "true" ]; then
             python3 - <<'PY'
           import importlib.util, os
@@ -187,9 +238,6 @@ jobs:
                   info = ota.verify_apk(apk, native)
                   print(f"Verified {apk.name}: size={info['size']} sha256={info['sha256']}")
           PY
-            for apk in app/build/outputs/apk/*/release/leanback-*.apk app/build/outputs/apk/*/release/mobile-*.apk; do
-              "$APKSIGNER" verify --verbose "$apk"
-            done
           else
             if [ -z "$RELEASE_NOTES" ]; then
               RELEASE_NOTES="$(git log -1 --pretty=%s)"
@@ -208,6 +256,16 @@ jobs:
               --mode mobile \
               --desc="$RELEASE_NOTES" \
               --output app/build/outputs/ota/mobile.json
+          fi
+          verified_count=0
+          for apk in app/build/outputs/apk/*/release/leanback-*.apk app/build/outputs/apk/*/release/mobile-*.apk; do
+            "$APKSIGNER" verify --verbose "$apk"
+            verified_count=$((verified_count + 1))
+          done
+          if [ "$ARM64_ONLY" = "true" ]; then
+            test "$verified_count" -eq 2
+          else
+            test "$verified_count" -eq 4
           fi
 
       - name: Stage default APKs
@@ -236,9 +294,12 @@ jobs:
       - name: Stage coexist APKs
         if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.arm64_only) }}
         run: |
+          APKSIGNER="$(find "${ANDROID_HOME}/build-tools" -name apksigner | sort -V | tail -n 1)"
+          test -x "$APKSIGNER"
           count=0
           for apk in app/build/outputs/apk/*/release/leanback-*-coexist.apk; do
             python3 -c 'import json,sys; m=json.load(open(sys.argv[1])); assert m["applicationId"]=="com.wobuhui666.android.tv", m["applicationId"]' "$(dirname "$apk")/output-metadata.json"
+            "$APKSIGNER" verify --verbose "$apk"
             cp "$apk" dist/
             count=$((count + 1))
           done
@@ -370,7 +431,7 @@ jobs:
           target_commitish: ${{ github.sha }}
           draft: true
           make_latest: false
-          prerelease: ${{ github.ref != 'refs/heads/ui/apple-tv-redesign' }}
+          prerelease: ${{ github.ref != 'refs/heads/ui/apple-tv-redesign' || (github.event_name == 'workflow_dispatch' && inputs.arm64_only) || env.USED_TEMP_SIGNING == 'true' }}
           fail_on_unmatched_files: true
           body_path: ${{ runner.temp }}/release-body.md
           files: |
@@ -384,8 +445,8 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_REPOSITORY: ${{ github.repository }}
           RELEASE_TAG: build-${{ github.run_id }}-${{ github.run_attempt }}
-          RELEASE_LATEST: ${{ github.ref == 'refs/heads/ui/apple-tv-redesign' }}
-          RELEASE_PRERELEASE: ${{ github.ref != 'refs/heads/ui/apple-tv-redesign' }}
+          RELEASE_LATEST: ${{ github.ref == 'refs/heads/ui/apple-tv-redesign' && !(github.event_name == 'workflow_dispatch' && inputs.arm64_only) && env.USED_TEMP_SIGNING != 'true' }}
+          RELEASE_PRERELEASE: ${{ github.ref != 'refs/heads/ui/apple-tv-redesign' || (github.event_name == 'workflow_dispatch' && inputs.arm64_only) || env.USED_TEMP_SIGNING == 'true' }}
         run: |
           gh release edit "$RELEASE_TAG" --repo "$RELEASE_REPOSITORY" \
             --draft=false --latest="$RELEASE_LATEST" --prerelease="$RELEASE_PRERELEASE"

@@ -7,6 +7,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import ipaddress
 import json
 import math
+import os
 from pathlib import Path
 import socket
 import ssl
@@ -30,12 +31,24 @@ DEFAULT_DISCOVERY_PORT = 9980
 DEFAULT_AUTH_RATE_LIMIT = 12
 DEFAULT_AUTH_RATE_WINDOW_SECONDS = 60.0
 DEFAULT_AUTH_RATE_MAX_KEYS = 4096
+DEFAULT_MAX_CONCURRENT_REQUESTS = 64
+DEFAULT_TLS_RELOAD_INTERVAL_SECONDS = 5.0
+DEFAULT_SHUTDOWN_JOIN_TIMEOUT_SECONDS = 5.0
 HEADER_TOKEN = "X-Lan-Sync-Token"
+PROXY_UNKNOWN_PEER = "proxy-unknown"
 
 _PATH_INFO = "/lan-sync/v1/info"
 _PATH_CHANGES = "/lan-sync/v1/history/changes"
+_PROXY_HEADERS = ("X-Forwarded-For", "X-Real-IP", "Forwarded")
 _TRANSIENT_UDP_ERRNOS = frozenset({errno.ECONNRESET, errno.EMSGSIZE, 10040, 10054})
 _CLOSED_SOCKET_ERRNOS = frozenset({errno.EBADF, 10038})
+_CLIENT_DISCONNECT_ERRORS = (
+    BrokenPipeError,
+    ConnectionResetError,
+    ConnectionAbortedError,
+    TimeoutError,
+    ssl.SSLError,
+)
 
 
 def _normalize_peer_ip(ip_str: str) -> str:
@@ -48,6 +61,157 @@ def _normalize_peer_ip(ip_str: str) -> str:
     if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
         return str(addr.ipv4_mapped)
     return str(addr)
+
+
+def _is_loopback_ip(ip_str: str) -> bool:
+    normalized = _normalize_peer_ip(ip_str)
+    if not normalized:
+        return False
+    try:
+        return ipaddress.ip_address(normalized).is_loopback
+    except ValueError:
+        return False
+
+
+def _parse_ip_token(raw: str) -> str | None:
+    if not isinstance(raw, str):
+        return None
+    token = raw.strip()
+    if len(token) >= 2 and token[0] == '"' and token[-1] == '"':
+        token = token[1:-1].strip()
+    if not token:
+        return None
+    if token.startswith("["):
+        end = token.find("]")
+        if end == -1:
+            return None
+        host_part = token[1:end]
+        rest = token[end + 1 :]
+        if rest:
+            if not rest.startswith(":"):
+                return None
+            port_str = rest[1:]
+            if not (port_str.isascii() and port_str.isdigit() and 1 <= int(port_str) <= 65535):
+                return None
+        token = host_part
+    elif token.count(":") == 1:
+        host_part, port_str = token.rsplit(":", 1)
+        if port_str.isascii() and port_str.isdigit() and 1 <= int(port_str) <= 65535:
+            token = host_part
+        else:
+            return None
+    try:
+        addr = ipaddress.ip_address(token)
+    except ValueError:
+        return None
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        return str(addr.ipv4_mapped)
+    return str(addr)
+
+
+def _split_unquoted(text: str, delimiter: str) -> list[str] | None:
+    parts: list[str] = []
+    buf: list[str] = []
+    in_quotes = False
+    escaped = False
+    for ch in text:
+        if escaped:
+            buf.append(ch)
+            escaped = False
+        elif in_quotes:
+            if ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_quotes = False
+                buf.append(ch)
+            else:
+                buf.append(ch)
+        else:
+            if ch == '"':
+                in_quotes = True
+                buf.append(ch)
+            elif ch == delimiter:
+                parts.append("".join(buf))
+                buf = []
+            else:
+                buf.append(ch)
+    if in_quotes or escaped:
+        return None
+    parts.append("".join(buf))
+    return parts
+
+
+def _extract_forwarded_for_tokens(header_values: list[str]) -> list[str | None]:
+    tokens: list[str | None] = []
+    for header_val in header_values:
+        elements = _split_unquoted(header_val, ",")
+        if elements is None:
+            tokens.append(None)
+            continue
+        for element in elements:
+            params = _split_unquoted(element, ";")
+            if params is None:
+                tokens.append(None)
+                continue
+            for_vals: list[str] = []
+            for param in params:
+                name, sep, val = param.partition("=")
+                if sep and name.strip().lower() == "for":
+                    for_vals.append(val.strip())
+            if len(for_vals) != 1:
+                tokens.append(None)
+            else:
+                tokens.append(for_vals[0])
+    return tokens
+
+
+def _pick_forwarded_client_ip(tokens: list[str | None]) -> str:
+    if not tokens:
+        return PROXY_UNKNOWN_PEER
+    leftmost_loopback: str | None = None
+    for token in reversed(tokens):
+        if token is None:
+            return PROXY_UNKNOWN_PEER
+        parsed = _parse_ip_token(token)
+        if parsed is None:
+            return PROXY_UNKNOWN_PEER
+        if not _is_loopback_ip(parsed):
+            return parsed
+        leftmost_loopback = parsed
+    return leftmost_loopback if leftmost_loopback is not None else PROXY_UNKNOWN_PEER
+
+
+def _sanitize_log_text(value: Any, *, max_len: int = 512) -> str:
+    text = value if isinstance(value, str) else str(value)
+    out: list[str] = []
+    length = 0
+    truncated = False
+    for ch in text:
+        code = ord(ch)
+        if 0x20 <= code <= 0x7E:
+            piece = ch
+        elif code <= 0xFF:
+            piece = f"\\x{code:02x}"
+        elif code <= 0xFFFF:
+            piece = f"\\u{code:04x}"
+        else:
+            piece = f"\\U{code:08x}"
+        if length + len(piece) > max_len:
+            truncated = True
+            break
+        out.append(piece)
+        length += len(piece)
+    result = "".join(out)
+    return result + "..." if truncated else result
+
+
+def _safe_log(log_fn: Callable[[str], None] | None, message: str) -> None:
+    if log_fn is None:
+        return
+    try:
+        log_fn(_sanitize_log_text(message))
+    except Exception:
+        pass
 
 
 def _rate_limit_key(ip_str: str) -> str:
@@ -157,44 +321,95 @@ class RelayRequestHandler(BaseHTTPRequestHandler):
             return str(self.client_address[0])
         return ""
 
+    def _socket_peer_ip(self) -> str:
+        return _normalize_peer_ip(self._client_ip())
+
+    def _has_proxy_headers(self) -> bool:
+        headers = getattr(self, "headers", None)
+        if headers is None:
+            return False
+        return any(bool(headers.get_all(name)) for name in _PROXY_HEADERS)
+
+    def _effective_client_ip(self) -> str:
+        peer = self._socket_peer_ip()
+        if not peer or not _is_loopback_ip(peer):
+            return peer
+        headers = getattr(self, "headers", None)
+        if headers is None or not getattr(self.server, "trust_proxy", False):
+            return peer
+
+        candidates: list[str] = []
+        xff_values = headers.get_all("X-Forwarded-For")
+        if xff_values:
+            xff_tokens: list[str | None] = []
+            for header_val in xff_values:
+                xff_tokens.extend(header_val.split(","))
+            candidates.append(_pick_forwarded_client_ip(xff_tokens))
+        real_ip_values = headers.get_all("X-Real-IP")
+        if real_ip_values:
+            candidates.append(_pick_forwarded_client_ip(list(real_ip_values)))
+        forwarded_values = headers.get_all("Forwarded")
+        if forwarded_values:
+            candidates.append(_pick_forwarded_client_ip(_extract_forwarded_for_tokens(forwarded_values)))
+
+        if not candidates:
+            return peer
+        for cand in candidates:
+            if cand != PROXY_UNKNOWN_PEER and not is_local_peer(cand):
+                return cand
+        if PROXY_UNKNOWN_PEER in candidates:
+            return PROXY_UNKNOWN_PEER
+        return candidates[0]
+
     def _is_local(self) -> bool:
-        return is_local_peer(self._client_ip())
+        peer = self._socket_peer_ip()
+        if _is_loopback_ip(peer) and self._has_proxy_headers() and not getattr(self.server, "trust_proxy", False):
+            return False
+        return is_local_peer(self._effective_client_ip())
+
+    def _needs_pre_route_auth(self) -> bool:
+        return not self._is_local() or bool(getattr(self.server, "require_auth_all", False))
 
     def _safe_log_path(self) -> str:
         raw_path = getattr(self, "path", "")
         if not isinstance(raw_path, str) or not raw_path:
             return "-"
         try:
-            return urllib.parse.urlsplit(raw_path).path or "-"
+            path_part = urllib.parse.urlsplit(raw_path).path or "-"
         except ValueError:
             return "<invalid-path>"
+        return _sanitize_log_text(path_part, max_len=256)
+
+    def _safe_log_peer(self) -> str:
+        peer = self._effective_client_ip() or "-"
+        return _sanitize_log_text(peer, max_len=64)
 
     def log_request(self, code: int | str = "-", size: int | str = "-") -> None:
         log_fn = getattr(self.server, "log_fn", None)
         if log_fn is not None:
-            cmd = getattr(self, "command", "-") or "-"
-            peer = _normalize_peer_ip(self._client_ip()) or "-"
-            log_fn(f"{cmd} {self._safe_log_path()} {code} peer={peer}")
+            cmd = _sanitize_log_text(getattr(self, "command", "-") or "-", max_len=32)
+            peer = self._safe_log_peer()
+            _safe_log(log_fn, f"{cmd} {self._safe_log_path()} {code} peer={peer}")
 
     def log_error(self, format: str, *args: Any) -> None:
         log_fn = getattr(self.server, "log_fn", None)
         if log_fn is not None:
-            peer = _normalize_peer_ip(self._client_ip()) or "-"
+            peer = self._safe_log_peer()
             try:
                 detail = format % args if args else format
             except (TypeError, ValueError):
                 detail = format
-            log_fn(f"HTTP error peer={peer}: {detail}")
+            _safe_log(log_fn, f"HTTP error peer={peer}: {_sanitize_log_text(detail, max_len=384)}")
 
     def log_message(self, format: str, *args: Any) -> None:
         log_fn = getattr(self.server, "log_fn", None)
         if log_fn is not None:
-            peer = _normalize_peer_ip(self._client_ip()) or "-"
+            peer = self._safe_log_peer()
             try:
                 detail = format % args if args else format
             except (TypeError, ValueError):
                 detail = format
-            log_fn(f"HTTP peer={peer}: {detail}")
+            _safe_log(log_fn, f"HTTP peer={peer}: {_sanitize_log_text(detail, max_len=384)}")
 
     def _send_json(
         self,
@@ -202,6 +417,7 @@ class RelayRequestHandler(BaseHTTPRequestHandler):
         payload: dict[str, Any],
         extra_headers: dict[str, str] | None = None,
     ) -> None:
+        self._response_sent = True
         if getattr(self, "request_version", "") == "HTTP/0.9":
             self.request_version = self.protocol_version
         self.close_connection = True
@@ -238,11 +454,12 @@ class RelayRequestHandler(BaseHTTPRequestHandler):
             414: "URI_TOO_LONG",
             429: "TOO_MANY_REQUESTS",
             431: "REQUEST_HEADER_FIELDS_TOO_LARGE",
+            500: "INTERNAL_ERROR",
             501: "NOT_IMPLEMENTED",
             505: "HTTP_VERSION_NOT_SUPPORTED",
         }
         error_code = error_map.get(status_code, f"HTTP_{status_code}")
-        if status_code in (400, 414, 429, 431, 505):
+        if status_code in (400, 414, 429, 431, 500, 505):
             self.close_connection = True
             self._send_json(status_code, {"error": error_code}, {"Connection": "close"})
         else:
@@ -250,6 +467,7 @@ class RelayRequestHandler(BaseHTTPRequestHandler):
 
     def handle_one_request(self) -> None:
         self._request_authed = False
+        self._response_sent = False
         try:
             self.raw_requestline = self.rfile.readline(65537)
             if len(self.raw_requestline) > 65536:
@@ -267,8 +485,9 @@ class RelayRequestHandler(BaseHTTPRequestHandler):
                 self.close_connection = True
                 self.wfile.flush()
                 return
-            if not self._is_local():
-                # WAN peers must authenticate before any path, method, or /info metadata is exposed.
+            if self._needs_pre_route_auth():
+                # WAN peers (and all peers when --require-auth-all is enabled) must authenticate
+                # before any path, method, or /info metadata is exposed.
                 if not self._require_auth():
                     self.wfile.flush()
                     return
@@ -278,10 +497,27 @@ class RelayRequestHandler(BaseHTTPRequestHandler):
                 self.wfile.flush()
                 return
             method = getattr(self, mname)
-            method()
+            try:
+                method()
+            except _CLIENT_DISCONNECT_ERRORS:
+                self.close_connection = True
+                return
+            except OSError as exc:
+                self.log_error("Unexpected OS error handling request: %r", exc)
+                if not self._response_sent:
+                    try:
+                        self._send_json(500, {"error": "INTERNAL_ERROR"}, {"Connection": "close"})
+                    except OSError:
+                        self.close_connection = True
+                else:
+                    self.close_connection = True
+                return
             self.wfile.flush()
         except TimeoutError as exc:
             self.log_error("Request timed out: %r", exc)
+            self.close_connection = True
+            return
+        except _CLIENT_DISCONNECT_ERRORS:
             self.close_connection = True
             return
 
@@ -294,7 +530,7 @@ class RelayRequestHandler(BaseHTTPRequestHandler):
     def _require_auth(self) -> bool:
         if getattr(self, "_request_authed", False):
             return True
-        client_ip = self._client_ip()
+        client_ip = self._effective_client_ip()
         retry_after = self.server.rate_limiter.retry_after(client_ip)
         if retry_after > 0:
             self.close_connection = True
@@ -321,12 +557,15 @@ class RelayRequestHandler(BaseHTTPRequestHandler):
             return None
 
     def _teardown_oversized_request(self, content_length: int) -> None:
-        # RFC 9112 section 9.6: half-close write side after sending 413 and drain a strictly
-        # bounded amount in small chunks so clients finish sending and read the 413 without RST.
-        try:
-            self.connection.shutdown(socket.SHUT_WR)
-        except OSError:
-            pass
+        # RFC 9112 section 9.6: for plain TCP half-close write side after sending 413 and drain
+        # a strictly bounded amount so clients finish sending and read the 413 without RST.
+        # For TLS sockets, avoid raw SHUT_WR before draining so TLS close_notify is not corrupted.
+        is_tls = isinstance(self.connection, ssl.SSLSocket)
+        if not is_tls:
+            try:
+                self.connection.shutdown(socket.SHUT_WR)
+            except OSError:
+                pass
         deadline = time.monotonic() + 0.5
         drained = 0
         target_drain = min(content_length, MAX_POST_BYTES * 2)
@@ -338,13 +577,19 @@ class RelayRequestHandler(BaseHTTPRequestHandler):
                 if not chunk:
                     break
                 drained += len(chunk)
-        except OSError:
+        except (ssl.SSLError, TimeoutError, OSError, ValueError):
             pass
+        if is_tls:
+            try:
+                self.connection.settimeout(0.2)
+                self.connection.unwrap()
+            except (ssl.SSLError, TimeoutError, OSError, ValueError):
+                pass
 
     def _handle_unsupported_method(self) -> None:
         if not self._require_peer_allowed():
             return
-        if not self._is_local() and not self._require_auth():
+        if self._needs_pre_route_auth() and not self._require_auth():
             return
         parsed = self._parse_request_url()
         if parsed is None:
@@ -359,13 +604,19 @@ class RelayRequestHandler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:
         if not self._require_peer_allowed():
             return
-        if not self._is_local() and not self._require_auth():
+        if self._needs_pre_route_auth() and not self._require_auth():
             return
         parsed = self._parse_request_url()
         if parsed is None:
             return
         if parsed.path == _PATH_INFO:
-            self._send_json(200, self.server.store.info(self.server.relay_name))
+            try:
+                info = self.server.store.info(self.server.relay_name)
+            except OSError as exc:
+                self.log_error("Store info failed: %r", exc)
+                self._send_json(500, {"error": "INTERNAL_ERROR"}, {"Connection": "close"})
+                return
+            self._send_json(200, info)
             return
         if parsed.path != _PATH_CHANGES:
             self._send_json(404, {"error": "NOT_FOUND"})
@@ -385,14 +636,19 @@ class RelayRequestHandler(BaseHTTPRequestHandler):
                     raise ValueError("INVALID_LIMIT")
                 limit = _parse_strict_int(params["limit"][0])
             result = self.server.store.changes_since(since=since, limit=limit)
-            self._send_json(200, result)
         except ValueError as exc:
             self._send_json(400, {"error": str(exc) or "BAD_REQUEST"})
+            return
+        except OSError as exc:
+            self.log_error("Store read failed: %r", exc)
+            self._send_json(500, {"error": "INTERNAL_ERROR"}, {"Connection": "close"})
+            return
+        self._send_json(200, result)
 
     def do_POST(self) -> None:
         if not self._require_peer_allowed():
             return
-        if not self._is_local() and not self._require_auth():
+        if self._needs_pre_route_auth() and not self._require_auth():
             return
         parsed = self._parse_request_url()
         if parsed is None:
@@ -455,11 +711,17 @@ class RelayRequestHandler(BaseHTTPRequestHandler):
             from_node_id = payload.get("fromNodeId")
             entries = payload.get("entries")
             result = self.server.store.merge_entries(entries=entries, from_node_id=from_node_id)
-            self._send_json(200, result)
         except (UnicodeDecodeError, json.JSONDecodeError):
             self._send_json(400, {"error": "INVALID_JSON"})
+            return
         except ValueError as exc:
             self._send_json(400, {"error": str(exc) or "BAD_REQUEST"})
+            return
+        except OSError as exc:
+            self.log_error("Store write failed: %r", exc)
+            self._send_json(500, {"error": "INTERNAL_ERROR"}, {"Connection": "close"})
+            return
+        self._send_json(200, result)
 
     do_PUT = _handle_unsupported_method
     do_DELETE = _handle_unsupported_method
@@ -479,8 +741,9 @@ def _is_unspecified_ipv6(host: str) -> bool:
 
 
 class RelayHttpServer(ThreadingHTTPServer):
-    allow_reuse_address = True
+    allow_reuse_address = os.name != "nt"
     daemon_threads = True
+    block_on_close = False
 
     def __init__(
         self,
@@ -490,39 +753,105 @@ class RelayHttpServer(ThreadingHTTPServer):
         log_fn: Callable[[str], None] | None = None,
         *,
         allow_wan: bool = True,
+        trust_proxy: bool = False,
+        require_auth_all: bool = False,
         tls_cert: str | Path | None = None,
         tls_key: str | Path | None = None,
         auth_rate_limit: int = DEFAULT_AUTH_RATE_LIMIT,
         auth_rate_window: float = DEFAULT_AUTH_RATE_WINDOW_SECONDS,
+        max_concurrent_requests: int = DEFAULT_MAX_CONCURRENT_REQUESTS,
+        tls_reload_interval: float = DEFAULT_TLS_RELOAD_INTERVAL_SECONDS,
+        shutdown_join_timeout: float = DEFAULT_SHUTDOWN_JOIN_TIMEOUT_SECONDS,
     ) -> None:
         self.store = store
         self.relay_name = name or socket.gethostname() or "TV-Relay"
         self.log_fn = log_fn
         self.allow_wan = bool(allow_wan)
+        self.trust_proxy = bool(trust_proxy)
+        self.require_auth_all = bool(require_auth_all)
         self.dual_stack = False
         self.rate_limiter = AuthRateLimiter(
             max_failures=auth_rate_limit,
             window_seconds=auth_rate_window,
         )
+        self._max_concurrent_requests = max(1, int(max_concurrent_requests))
+        self._request_semaphore = threading.BoundedSemaphore(self._max_concurrent_requests)
+        self._threads_lock = threading.Lock()
+        self._active_threads: set[threading.Thread] = set()
+        self._shutdown_join_timeout = max(0.1, float(shutdown_join_timeout))
+
         self.tls_context: ssl.SSLContext | None = None
+        self._tls_cert_path: Path | None = None
+        self._tls_key_path: Path | None = None
+        self._tls_mtimes: tuple[int, int] | None = None
+        self._tls_lock = threading.Lock()
+        self._tls_reload_interval = max(0.0, float(tls_reload_interval))
+        self._tls_last_check: float = 0.0
+
         if bool(tls_cert) != bool(tls_key):
             raise ValueError("TLS_CERT_AND_KEY_REQUIRED")
         if tls_cert and tls_key:
-            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-            ctx.minimum_version = ssl.TLSVersion.TLSv1_2
-            ctx.load_cert_chain(certfile=str(tls_cert), keyfile=str(tls_key))
-            self.tls_context = ctx
+            cert_path = Path(tls_cert)
+            key_path = Path(tls_key)
+            cert_mtime_ns = cert_path.stat().st_mtime_ns
+            key_mtime_ns = key_path.stat().st_mtime_ns
+            self.tls_context = self._build_tls_context(cert_path, key_path)
+            self._tls_cert_path = cert_path
+            self._tls_key_path = key_path
+            self._tls_mtimes = (cert_mtime_ns, key_mtime_ns)
+            self._tls_last_check = time.monotonic()
 
         host_str = str(server_address[0])
         if ":" in host_str:
             self.address_family = socket.AF_INET6
         super().__init__(server_address, RelayRequestHandler)
 
+    @staticmethod
+    def _build_tls_context(cert_path: Path, key_path: Path) -> ssl.SSLContext:
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+        ctx.load_cert_chain(certfile=str(cert_path), keyfile=str(key_path))
+        return ctx
+
+    def _get_tls_context(self, *, force: bool = False) -> ssl.SSLContext | None:
+        if self._tls_cert_path is None or self._tls_key_path is None:
+            return self.tls_context
+        now = time.monotonic()
+        if not force and (now - self._tls_last_check) < self._tls_reload_interval:
+            return self.tls_context
+        with self._tls_lock:
+            now = time.monotonic()
+            if not force and (now - self._tls_last_check) < self._tls_reload_interval:
+                return self.tls_context
+            self._tls_last_check = now
+            try:
+                current_mtimes = (
+                    self._tls_cert_path.stat().st_mtime_ns,
+                    self._tls_key_path.stat().st_mtime_ns,
+                )
+            except OSError as exc:
+                _safe_log(self.log_fn, f"TLS certificate stat failed; keeping previous context: {exc}")
+                return self.tls_context
+            if current_mtimes == self._tls_mtimes:
+                return self.tls_context
+            try:
+                new_ctx = self._build_tls_context(self._tls_cert_path, self._tls_key_path)
+            except (ssl.SSLError, OSError) as exc:
+                _safe_log(self.log_fn, f"TLS certificate reload failed; keeping previous context: {exc}")
+                return self.tls_context
+            self.tls_context = new_ctx
+            self._tls_mtimes = current_mtimes
+            _safe_log(self.log_fn, "Reloaded TLS certificate and key")
+            return self.tls_context
+
     @property
     def tls_enabled(self) -> bool:
         return self.tls_context is not None
 
     def server_bind(self) -> None:
+        self.allow_reuse_address = os.name != "nt"
+        if os.name == "nt" and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
         host_str = str(self.server_address[0])
         if self.address_family == socket.AF_INET6 and _is_unspecified_ipv6(host_str):
             if hasattr(socket, "IPPROTO_IPV6") and hasattr(socket, "IPV6_V6ONLY"):
@@ -533,18 +862,63 @@ class RelayHttpServer(ThreadingHTTPServer):
                     self.dual_stack = False
         super().server_bind()
 
+    def process_request(self, request: Any, client_address: Any) -> None:
+        if not self._request_semaphore.acquire(blocking=False):
+            peer = _normalize_peer_ip(client_address[0] if client_address else "") or "-"
+            _safe_log(self.log_fn, f"Connection limit reached; closing excess connection peer={peer}")
+            self.shutdown_request(request)
+            return
+        thread = threading.Thread(
+            target=self._run_request_thread,
+            args=(request, client_address),
+            daemon=self.daemon_threads,
+        )
+        try:
+            with self._threads_lock:
+                thread.start()
+                self._active_threads.add(thread)
+        except BaseException:
+            self._request_semaphore.release()
+            self.shutdown_request(request)
+            raise
+
+    def _run_request_thread(self, request: Any, client_address: Any) -> None:
+        try:
+            self.process_request_thread(request, client_address)
+        finally:
+            self._request_semaphore.release()
+            with self._threads_lock:
+                self._active_threads.discard(threading.current_thread())
+
     def process_request_thread(self, request: Any, client_address: Any) -> None:
-        if self.tls_context is not None:
+        tls_ctx = self._get_tls_context()
+        if tls_ctx is not None:
             try:
                 request.settimeout(RelayRequestHandler.timeout)
-                request = self.tls_context.wrap_socket(request, server_side=True)
+                request = tls_ctx.wrap_socket(request, server_side=True)
             except (ssl.SSLError, TimeoutError, OSError) as exc:
-                if self.log_fn is not None:
-                    peer = _normalize_peer_ip(client_address[0] if client_address else "") or "-"
-                    self.log_fn(f"TLS handshake failed peer={peer}: {exc}")
+                peer = _normalize_peer_ip(client_address[0] if client_address else "") or "-"
+                _safe_log(self.log_fn, f"TLS handshake failed peer={peer}: {exc}")
                 self.shutdown_request(request)
                 return
         super().process_request_thread(request, client_address)
+
+    def server_close(self) -> None:
+        super().server_close()
+        deadline = time.monotonic() + self._shutdown_join_timeout
+        while True:
+            with self._threads_lock:
+                threads = [th for th in self._active_threads if th is not threading.current_thread()]
+            if not threads:
+                break
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            for thread in threads:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    break
+                thread.join(timeout=rem)
 
 
 class DiscoveryResponder:
@@ -556,13 +930,17 @@ class DiscoveryResponder:
         http_port: int,
         bind_host: str = "0.0.0.0",
         log_fn: Callable[[str], None] | None = None,
+        scheme: str = "http",
     ) -> None:
+        if not isinstance(scheme, str) or scheme not in ("http", "https"):
+            raise ValueError("INVALID_SCHEME")
         self._requested_port = discover_port
         self._store = store
         self._name = name
         self._http_port = http_port
         self._bind_host = bind_host
         self._log_fn = log_fn
+        self._scheme = scheme
         self._stop_event = threading.Event()
         self._sock: socket.socket | None = None
         self._thread: threading.Thread | None = None
@@ -578,7 +956,10 @@ class DiscoveryResponder:
         family = socket.AF_INET6 if ":" in self._bind_host else socket.AF_INET
         sock = socket.socket(family, socket.SOCK_DGRAM)
         try:
-            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            if os.name != "nt":
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            elif hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
             if family == socket.AF_INET:
                 try:
                     sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
@@ -610,7 +991,7 @@ class DiscoveryResponder:
 
     def _build_announce(self) -> bytes:
         info = self._store.info(self._name)
-        packet = {
+        packet: dict[str, Any] = {
             "magic": DISCOVERY_MAGIC,
             "protocol": PROTOCOL,
             "type": "announce",
@@ -622,6 +1003,8 @@ class DiscoveryResponder:
             "authRequired": True,
             "groupHash": info["groupHash"],
         }
+        if self._scheme == "https":
+            packet["scheme"] = "https"
         return canonical_json(packet).encode("utf-8")
 
     def _handle_datagram(self, raw: bytes, addr: tuple[Any, ...], sock: socket.socket) -> None:
@@ -669,7 +1052,6 @@ class DiscoveryResponder:
                     continue
                 if err_code in _CLOSED_SOCKET_ERRNOS or exc.errno in _CLOSED_SOCKET_ERRNOS:
                     break
-                if self._log_fn is not None:
-                    self._log_fn(f"UDP discovery responder stopped unexpectedly: {exc}")
+                _safe_log(self._log_fn, f"UDP discovery responder stopped unexpectedly: {exc}")
                 break
             self._handle_datagram(raw, addr, sock)

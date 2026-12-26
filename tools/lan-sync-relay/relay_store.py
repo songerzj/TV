@@ -106,13 +106,15 @@ def is_local_peer(ip_str: str) -> bool:
 def is_portable_url(value: str) -> bool:
     if not isinstance(value, str) or not value or value != value.strip():
         return False
-    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value):
+    if "\\" in value:
+        return False
+    if any(ch.isspace() or ord(ch) < 0x20 or 0x7F <= ord(ch) <= 0x9F for ch in value):
         return False
     try:
         parsed = urllib.parse.urlsplit(value)
         if parsed.scheme.lower() not in ("http", "https"):
             return False
-        if not parsed.netloc or any(ch.isspace() for ch in parsed.netloc):
+        if not parsed.netloc or "@" in parsed.netloc:
             return False
         if not parsed.hostname:
             return False
@@ -230,6 +232,16 @@ def _copy_entry(entry: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+_REPLACE_MAX_ATTEMPTS = 8
+_REPLACE_BASE_DELAY_SECONDS = 0.02
+_REPLACE_MAX_DELAY_SECONDS = 0.2
+_REPLACE_RETRY_WINERRORS = frozenset({5, 32})
+
+
+def _is_retryable_replace_error(exc: OSError) -> bool:
+    return isinstance(exc, PermissionError) or getattr(exc, "winerror", None) in _REPLACE_RETRY_WINERRORS
+
+
 def _atomic_write_text(path: Path, content: str, *, mode: int | None = None) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
@@ -243,7 +255,15 @@ def _atomic_write_text(path: Path, content: str, *, mode: int | None = None) -> 
             fh.write(content)
             fh.flush()
             os.fsync(fh.fileno())
-        os.replace(tmp_path, path)
+        for attempt in range(_REPLACE_MAX_ATTEMPTS):
+            try:
+                os.replace(tmp_path, path)
+                break
+            except OSError as exc:
+                if not _is_retryable_replace_error(exc) or attempt + 1 >= _REPLACE_MAX_ATTEMPTS:
+                    raise
+                delay = min(_REPLACE_MAX_DELAY_SECONDS, _REPLACE_BASE_DELAY_SECONDS * (2**attempt))
+                time.sleep(delay)
     except BaseException:
         if fd_owned:
             try:
@@ -443,7 +463,7 @@ class RelayStore:
             matching.sort(key=lambda rec: rec.seq)
             page = matching[:limit]
             has_more = len(matching) > limit
-            next_seq = page[-1].seq if page else self._latest_seq
+            next_seq = page[-1].seq if has_more else self._latest_seq
             return {
                 "protocol": PROTOCOL,
                 "nodeId": self._node_id,

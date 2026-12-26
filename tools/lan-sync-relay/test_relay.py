@@ -1320,6 +1320,970 @@ class RelayTests(unittest.TestCase):
                 srv.server_close()
                 t.join(timeout=2.0)
 
+    def test_reverse_proxy_auth_headers_and_per_client_rate_limiting(self):
+        import relay_server
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = RelayStore(Path(tmp), token_override="secret123456")
+
+            # 1) trust_proxy=False: loopback requests carrying forwarding headers MUST be treated as WAN.
+            srv_untrusted = RelayHttpServer(("127.0.0.1", 0), store, name="Proxy-Untrusted", trust_proxy=False)
+            port = srv_untrusted.server_address[1]
+            t = threading.Thread(target=srv_untrusted.serve_forever, daemon=True)
+            t.start()
+            try:
+                # Plain loopback without forwarding headers remains local (200 on /info without token).
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=2.0)
+                try:
+                    conn.request("GET", "/lan-sync/v1/info")
+                    resp = conn.getresponse()
+                    resp.read()
+                    self.assertEqual(resp.status, 200)
+                finally:
+                    conn.close()
+
+                # Loopback WITH any forwarding header requires auth on /info even when trust_proxy=False.
+                for hdr_name, hdr_val in (
+                    ("X-Forwarded-For", "203.0.113.5"),
+                    ("X-Forwarded-For", "192.168.1.50"),
+                    ("X-Real-IP", "203.0.113.5"),
+                    ("Forwarded", "for=203.0.113.5;proto=https"),
+                ):
+                    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=2.0)
+                    try:
+                        conn.request("GET", "/lan-sync/v1/info", headers={hdr_name: hdr_val})
+                        resp = conn.getresponse()
+                        body = json.loads(resp.read().decode("utf-8"))
+                        self.assertEqual(resp.status, 401, f"{hdr_name}: {hdr_val}")
+                        self.assertEqual(body["error"], "UNAUTHORIZED")
+                    finally:
+                        conn.close()
+
+                    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=2.0)
+                    try:
+                        conn.request(
+                            "GET",
+                            "/lan-sync/v1/info",
+                            headers={hdr_name: hdr_val, "X-Lan-Sync-Token": "secret123456"},
+                        )
+                        resp = conn.getresponse()
+                        resp.read()
+                        self.assertEqual(resp.status, 200, f"{hdr_name}: {hdr_val}")
+                    finally:
+                        conn.close()
+
+                # --lan-only rejects proxied requests on loopback when trust_proxy=False.
+                with mock.patch.object(srv_untrusted, "allow_wan", False):
+                    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=2.0)
+                    try:
+                        conn.request(
+                            "GET",
+                            "/lan-sync/v1/info",
+                            headers={"X-Forwarded-For": "203.0.113.5", "X-Lan-Sync-Token": "secret123456"},
+                        )
+                        resp = conn.getresponse()
+                        body = json.loads(resp.read().decode("utf-8"))
+                        self.assertEqual(resp.status, 403)
+                        self.assertEqual(body["error"], "FORBIDDEN_NON_LAN")
+                    finally:
+                        conn.close()
+            finally:
+                srv_untrusted.shutdown()
+                srv_untrusted.server_close()
+                t.join(timeout=2.0)
+
+            # 2) trust_proxy=True: extracts real client IP from loopback only, enforces per-client rate limits.
+            logs: list[str] = []
+            srv_trusted = RelayHttpServer(
+                ("127.0.0.1", 0),
+                store,
+                name="Proxy-Trusted",
+                log_fn=logs.append,
+                trust_proxy=True,
+                auth_rate_limit=3,
+                auth_rate_window=60.0,
+            )
+            port2 = srv_trusted.server_address[1]
+            t2 = threading.Thread(target=srv_trusted.serve_forever, daemon=True)
+            t2.start()
+            try:
+                # Header extraction edge cases on loopback:
+                cases = [
+                    # Spoofed leftmost loopback ignored; rightmost non-loopback WAN IP wins -> 401
+                    ({"X-Forwarded-For": "127.0.0.1, 203.0.113.10"}, 401),
+                    # Chained local proxy hop -> rightmost non-loopback WAN IP wins -> 401
+                    ({"X-Forwarded-For": "203.0.113.11, 127.0.0.1"}, 401),
+                    # All loopback entries -> leftmost valid loopback -> local 200
+                    ({"X-Forwarded-For": "127.0.0.1, ::1"}, 200),
+                    # Invalid X-Forwarded-For -> proxy-unknown (non-local) -> 401
+                    ({"X-Forwarded-For": "not-an-ip"}, 401),
+                    # X-Real-IP WAN IPv6 -> 401; invalid -> proxy-unknown -> 401
+                    ({"X-Real-IP": "240e:3b4:1234:5678::1"}, 401),
+                    ({"X-Real-IP": "bad-ip"}, 401),
+                    # RFC 7239 Forwarded with quoted bracketed IPv6 + port -> WAN -> 401
+                    ({"Forwarded": 'for="[2001:db8:cafe::17]:4711";proto=https'}, 401),
+                    # RFC 7239 Forwarded with quoted host containing decoy ;for=127.0.0.1 -> WAN -> 401
+                    ({"Forwarded": 'for=203.0.113.12:54321;host="a,b;for=127.0.0.1"'}, 401),
+                    # RFC 7239 Forwarded unknown -> proxy-unknown -> 401
+                    ({"Forwarded": "for=unknown;proto=https"}, 401),
+                    # Direct loopback without forwarding headers -> genuine local -> 200
+                    ({}, 200),
+                    # Proxied LAN client -> local -> 200
+                    ({"X-Forwarded-For": "192.168.1.50"}, 200),
+                ]
+                for hdrs, expected_status in cases:
+                    conn = http.client.HTTPConnection("127.0.0.1", port2, timeout=2.0)
+                    try:
+                        conn.request("GET", "/lan-sync/v1/info", headers=hdrs)
+                        resp = conn.getresponse()
+                        resp.read()
+                        self.assertEqual(resp.status, expected_status, f"headers={hdrs}")
+                    finally:
+                        conn.close()
+                self.assertTrue(any("peer=proxy-unknown" in line for line in logs), logs)
+
+                # Per-client rate limiting behind proxy: client A gets 429, client B is unaffected!
+                for _ in range(3):
+                    conn = http.client.HTTPConnection("127.0.0.1", port2, timeout=2.0)
+                    try:
+                        conn.request(
+                            "GET",
+                            "/lan-sync/v1/info",
+                            headers={"X-Forwarded-For": "198.51.100.10", "X-Lan-Sync-Token": "wrong"},
+                        )
+                        resp = conn.getresponse()
+                        resp.read()
+                        self.assertEqual(resp.status, 401)
+                    finally:
+                        conn.close()
+
+                conn = http.client.HTTPConnection("127.0.0.1", port2, timeout=2.0)
+                try:
+                    conn.request(
+                        "GET",
+                        "/lan-sync/v1/info",
+                        headers={"X-Forwarded-For": "198.51.100.10", "X-Lan-Sync-Token": "secret123456"},
+                    )
+                    resp = conn.getresponse()
+                    resp.read()
+                    self.assertEqual(resp.status, 429)
+                finally:
+                    conn.close()
+
+                # Different client behind the same loopback proxy succeeds with valid token.
+                conn = http.client.HTTPConnection("127.0.0.1", port2, timeout=2.0)
+                try:
+                    conn.request(
+                        "GET",
+                        "/lan-sync/v1/info",
+                        headers={"X-Forwarded-For": "198.51.100.20", "X-Lan-Sync-Token": "secret123456"},
+                    )
+                    resp = conn.getresponse()
+                    resp.read()
+                    self.assertEqual(resp.status, 200)
+                finally:
+                    conn.close()
+
+                # --lan-only with trust_proxy=True rejects proxied WAN client with 403, allows proxied LAN.
+                with mock.patch.object(srv_trusted, "allow_wan", False):
+                    conn = http.client.HTTPConnection("127.0.0.1", port2, timeout=2.0)
+                    try:
+                        conn.request(
+                            "GET",
+                            "/lan-sync/v1/info",
+                            headers={"X-Forwarded-For": "198.51.100.20", "X-Lan-Sync-Token": "secret123456"},
+                        )
+                        resp = conn.getresponse()
+                        resp.read()
+                        self.assertEqual(resp.status, 403)
+                    finally:
+                        conn.close()
+
+                    conn = http.client.HTTPConnection("127.0.0.1", port2, timeout=2.0)
+                    try:
+                        conn.request("GET", "/lan-sync/v1/info", headers={"X-Forwarded-For": "192.168.1.50"})
+                        resp = conn.getresponse()
+                        resp.read()
+                        self.assertEqual(resp.status, 200)
+                    finally:
+                        conn.close()
+
+                # Non-loopback socket peer MUST NEVER have forwarding headers trusted (anti-spoofing).
+                with mock.patch.object(relay_server.RelayRequestHandler, "_client_ip", lambda _self: "203.0.113.99"):
+                    conn = http.client.HTTPConnection("127.0.0.1", port2, timeout=2.0)
+                    try:
+                        conn.request("GET", "/lan-sync/v1/info", headers={"X-Forwarded-For": "127.0.0.1"})
+                        resp = conn.getresponse()
+                        resp.read()
+                        self.assertEqual(resp.status, 401)
+                    finally:
+                        conn.close()
+
+                    with mock.patch.object(srv_trusted, "allow_wan", False):
+                        conn = http.client.HTTPConnection("127.0.0.1", port2, timeout=2.0)
+                        try:
+                            conn.request("GET", "/lan-sync/v1/info", headers={"X-Forwarded-For": "127.0.0.1"})
+                            resp = conn.getresponse()
+                            resp.read()
+                            self.assertEqual(resp.status, 403)
+                        finally:
+                            conn.close()
+
+                # Dual-stack IPv4-mapped loopback ::ffff:127.0.0.1 is recognized as loopback.
+                with mock.patch.object(
+                    relay_server.RelayRequestHandler, "_client_ip", lambda _self: "::ffff:127.0.0.1"
+                ):
+                    conn = http.client.HTTPConnection("127.0.0.1", port2, timeout=2.0)
+                    try:
+                        conn.request("GET", "/lan-sync/v1/info", headers={"X-Forwarded-For": "198.51.100.30"})
+                        resp = conn.getresponse()
+                        resp.read()
+                        self.assertEqual(resp.status, 401)
+                    finally:
+                        conn.close()
+
+                # Regression tests for fail-closed proxy parsing & cross-header spoofing:
+                self.assertIsNone(relay_server._split_unquoted('for="unterminated', ","))
+                self.assertIsNone(relay_server._split_unquoted('for="trailing-escape\\', ","))
+                self.assertEqual(
+                    relay_server._pick_forwarded_client_ip(["192.168.1.50", "unknown"]),
+                    relay_server.PROXY_UNKNOWN_PEER,
+                )
+                self.assertEqual(
+                    relay_server._pick_forwarded_client_ip(["bad", "127.0.0.1"]),
+                    relay_server.PROXY_UNKNOWN_PEER,
+                )
+                self.assertEqual(
+                    relay_server._pick_forwarded_client_ip(
+                        relay_server._extract_forwarded_for_tokens(['for=192.168.1.50;host="unclosed, for=203.0.113.5'])
+                    ),
+                    relay_server.PROXY_UNKNOWN_PEER,
+                )
+                self.assertEqual(
+                    relay_server._pick_forwarded_client_ip(
+                        relay_server._extract_forwarded_for_tokens(["for=192.168.1.50, proto=https"])
+                    ),
+                    relay_server.PROXY_UNKNOWN_PEER,
+                )
+                self.assertEqual(
+                    relay_server._pick_forwarded_client_ip(
+                        relay_server._extract_forwarded_for_tokens(["for=192.168.1.50;for=203.0.113.5"])
+                    ),
+                    relay_server.PROXY_UNKNOWN_PEER,
+                )
+
+                spoof_cases = [
+                    # Unclosed quote in Forwarded -> fail closed (401)
+                    {"Forwarded": 'for=192.168.1.50;host="unclosed, for=203.0.113.5'},
+                    # Trailing escape in Forwarded -> fail closed (401)
+                    {"Forwarded": 'for="192.168.1.50\\'},
+                    # Obfuscated/unknown rightmost hop after spoofed LAN IP -> fail closed (401)
+                    {"X-Forwarded-For": "192.168.1.50, unknown"},
+                    {"Forwarded": "for=192.168.1.50, for=_hidden"},
+                    # Missing for= on rightmost Forwarded element -> fail closed (401)
+                    {"Forwarded": "for=192.168.1.50, proto=https"},
+                    # Duplicate for= in single Forwarded element -> fail closed (401)
+                    {"Forwarded": "for=192.168.1.50;for=203.0.113.5"},
+                    # Cross-header spoofing: attacker sends X-Forwarded-For LAN while proxy sets X-Real-IP WAN
+                    {"X-Forwarded-For": "192.168.1.50", "X-Real-IP": "203.0.113.5"},
+                    # Cross-header spoofing: attacker sends X-Forwarded-For LAN while proxy sets Forwarded WAN
+                    {"X-Forwarded-For": "192.168.1.50", "Forwarded": "for=203.0.113.6"},
+                    # Cross-header spoofing: attacker sends X-Forwarded-For LAN while proxy sets invalid X-Real-IP
+                    {"X-Forwarded-For": "192.168.1.50", "X-Real-IP": "not-an-ip"},
+                ]
+                for spoof_hdrs in spoof_cases:
+                    srv_trusted.rate_limiter.record_success(relay_server.PROXY_UNKNOWN_PEER)
+                    conn = http.client.HTTPConnection("127.0.0.1", port2, timeout=2.0)
+                    try:
+                        conn.request("GET", "/lan-sync/v1/info", headers=spoof_hdrs)
+                        resp = conn.getresponse()
+                        resp.read()
+                        self.assertEqual(resp.status, 401, f"spoof_hdrs={spoof_hdrs}")
+                    finally:
+                        conn.close()
+
+                # Cross-header spoofing is also rejected with 403 in --lan-only mode.
+                with mock.patch.object(srv_trusted, "allow_wan", False):
+                    for lan_only_spoof in (
+                        {"X-Forwarded-For": "192.168.1.50", "X-Real-IP": "203.0.113.5"},
+                        {"X-Forwarded-For": "192.168.1.50", "Forwarded": "for=203.0.113.6"},
+                        {"X-Forwarded-For": "192.168.1.50, unknown"},
+                    ):
+                        conn = http.client.HTTPConnection("127.0.0.1", port2, timeout=2.0)
+                        try:
+                            conn.request(
+                                "GET",
+                                "/lan-sync/v1/info",
+                                headers={**lan_only_spoof, "X-Lan-Sync-Token": "secret123456"},
+                            )
+                            resp = conn.getresponse()
+                            resp.read()
+                            self.assertEqual(resp.status, 403, f"lan_only_spoof={lan_only_spoof}")
+                        finally:
+                            conn.close()
+
+                # When ALL present forwarding headers agree the client is local, local access succeeds (200).
+                conn = http.client.HTTPConnection("127.0.0.1", port2, timeout=2.0)
+                try:
+                    conn.request(
+                        "GET",
+                        "/lan-sync/v1/info",
+                        headers={
+                            "X-Forwarded-For": "192.168.1.50",
+                            "X-Real-IP": "192.168.1.50",
+                            "Forwarded": "for=192.168.1.50;proto=https",
+                        },
+                    )
+                    resp = conn.getresponse()
+                    resp.read()
+                    self.assertEqual(resp.status, 200)
+                finally:
+                    conn.close()
+            finally:
+                srv_trusted.shutdown()
+                srv_trusted.server_close()
+                t2.join(timeout=2.0)
+
+    def test_require_auth_all_and_new_cli_flags(self):
+        import lan_sync_relay
+        import relay_server
+
+        with mock.patch.dict(os.environ, {}, clear=False):
+            for k in ("TV_LAN_SYNC_TRUST_PROXY", "TV_LAN_SYNC_REQUIRE_AUTH_ALL"):
+                os.environ.pop(k, None)
+            args_default = lan_sync_relay.build_parser().parse_args([])
+            self.assertFalse(args_default.trust_proxy)
+            self.assertFalse(args_default.require_auth_all)
+            args_flags = lan_sync_relay.build_parser().parse_args(["--trust-proxy", "--require-auth-all"])
+            self.assertTrue(args_flags.trust_proxy)
+            self.assertTrue(args_flags.require_auth_all)
+
+        with mock.patch.dict(
+            os.environ,
+            {"TV_LAN_SYNC_TRUST_PROXY": "1", "TV_LAN_SYNC_REQUIRE_AUTH_ALL": "true"},
+            clear=False,
+        ):
+            args_env = lan_sync_relay.build_parser().parse_args([])
+            self.assertTrue(args_env.trust_proxy)
+            self.assertTrue(args_env.require_auth_all)
+
+        # Non-canonical unspecified IPv6 addresses are recognized properly.
+        for unspec in ("::", "::0", "0:0:0:0:0:0:0:0"):
+            self.assertTrue(relay_server._is_unspecified_ipv6(unspec), unspec)
+        self.assertFalse(relay_server._is_unspecified_ipv6("::1"))
+        self.assertFalse(relay_server._is_unspecified_ipv6("0.0.0.0"))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = RelayStore(Path(tmp), token_override="secret123456")
+            lines = lan_sync_relay.format_startup_lines(
+                store=store,
+                name="AuthAll-PC",
+                host="127.0.0.1",
+                port=9979,
+                discover_port=0,
+                token_from_override=True,
+                trust_proxy=True,
+                require_auth_all=True,
+            )
+            self.assertTrue(any("--trust-proxy" in line for line in lines))
+            self.assertTrue(any("--require-auth-all" in line for line in lines))
+
+            srv = RelayHttpServer(("127.0.0.1", 0), store, name="AuthAll-PC", require_auth_all=True)
+            port = srv.server_address[1]
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            try:
+                # Even direct loopback /info and unknown path require X-Lan-Sync-Token.
+                for path in ("/lan-sync/v1/info", "/lan-sync/v1/unknown"):
+                    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=2.0)
+                    try:
+                        conn.request("GET", path)
+                        resp = conn.getresponse()
+                        resp.read()
+                        self.assertEqual(resp.status, 401, path)
+                    finally:
+                        conn.close()
+
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=2.0)
+                try:
+                    conn.request("GET", "/lan-sync/v1/info", headers={"X-Lan-Sync-Token": "secret123456"})
+                    resp = conn.getresponse()
+                    info = json.loads(resp.read().decode("utf-8"))
+                    self.assertEqual(resp.status, 200)
+                    self.assertEqual(info["name"], "AuthAll-PC")
+                finally:
+                    conn.close()
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                t.join(timeout=2.0)
+
+    def test_tls_discovery_scheme_cert_hot_reload_and_oversized_post(self):
+        import shutil
+        import ssl
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = RelayStore(Path(tmp) / "data", token_override="secret123456")
+
+            # DiscoveryResponder scheme parameter: http omits 'scheme', https includes 'scheme': 'https'.
+            udp_http = DiscoveryResponder(0, store, name="HTTP-PC", http_port=9979, scheme="http")
+            ann_http = json.loads(udp_http._build_announce().decode("utf-8"))
+            self.assertEqual(ann_http["httpPort"], 9979)
+            self.assertNotIn("scheme", ann_http)
+
+            udp_https = DiscoveryResponder(0, store, name="HTTPS-PC", http_port=9979, scheme="https")
+            ann_https = json.loads(udp_https._build_announce().decode("utf-8"))
+            self.assertEqual(ann_https["httpPort"], 9979)
+            self.assertEqual(ann_https["scheme"], "https")
+
+            with self.assertRaisesRegex(ValueError, "INVALID_SCHEME"):
+                DiscoveryResponder(0, store, name="Bad-PC", http_port=9979, scheme="ftp")
+
+            if not shutil.which("openssl"):
+                return
+
+            def _gen_cert(cert_file: Path, key_file: Path, cn: str) -> None:
+                subprocess.run(
+                    [
+                        "openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+                        "-keyout", str(key_file), "-out", str(cert_file),
+                        "-days", "1", "-subj", f"/CN={cn}",
+                        "-addext", "subjectAltName=DNS:localhost,IP:127.0.0.1",
+                    ],
+                    check=True,
+                    capture_output=True,
+                )
+
+            cert1 = Path(tmp) / "cert1.pem"
+            key1 = Path(tmp) / "key1.pem"
+            cert2 = Path(tmp) / "cert2.pem"
+            key2 = Path(tmp) / "key2.pem"
+            active_cert = Path(tmp) / "active-cert.pem"
+            active_key = Path(tmp) / "active-key.pem"
+            _gen_cert(cert1, key1, "relay-v1")
+            _gen_cert(cert2, key2, "relay-v2")
+            active_cert.write_bytes(cert1.read_bytes())
+            active_key.write_bytes(key1.read_bytes())
+
+            logs: list[str] = []
+            srv = RelayHttpServer(
+                ("127.0.0.1", 0),
+                store,
+                name="TLS-Reload",
+                log_fn=logs.append,
+                tls_cert=active_cert,
+                tls_key=active_key,
+                tls_reload_interval=0.01,
+            )
+            port = srv.server_address[1]
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            try:
+                ctx1 = ssl.create_default_context(cafile=str(cert1))
+                ctx2 = ssl.create_default_context(cafile=str(cert2))
+
+                # Initial cert1 serves cleanly.
+                conn = http.client.HTTPSConnection("127.0.0.1", port, timeout=2.0, context=ctx1)
+                try:
+                    conn.request("GET", "/lan-sync/v1/info", headers={"X-Lan-Sync-Token": "secret123456"})
+                    resp = conn.getresponse()
+                    resp.read()
+                    self.assertEqual(resp.status, 200)
+                finally:
+                    conn.close()
+
+                # Oversized POST over TLS returns 413 cleanly without corrupting TLS teardown.
+                conn_big = http.client.HTTPSConnection("127.0.0.1", port, timeout=3.0, context=ctx1)
+                try:
+                    conn_big.request(
+                        "POST",
+                        "/lan-sync/v1/history/changes",
+                        body=b"x" * (MAX_POST_BYTES + 128),
+                        headers={"Content-Type": "application/json", "X-Lan-Sync-Token": "secret123456"},
+                    )
+                    resp_big = conn_big.getresponse()
+                    body_big = json.loads(resp_big.read().decode("utf-8"))
+                    self.assertEqual(resp_big.status, 413)
+                    self.assertEqual(body_big["error"], "PAYLOAD_TOO_LARGE")
+                finally:
+                    conn_big.close()
+
+                # Simulate transient mid-renewal failure: cert replaced with cert2 while key is still key1.
+                active_cert.write_bytes(cert2.read_bytes())
+                future_ns = time.time_ns() + 10_000_000_000
+                os.utime(active_cert, ns=(future_ns, future_ns))
+                srv._get_tls_context(force=True)
+                self.assertTrue(any("reload failed" in line for line in logs), logs)
+
+                # Previous valid cert1 MUST still keep serving during the failed reload!
+                conn_still1 = http.client.HTTPSConnection("127.0.0.1", port, timeout=2.0, context=ctx1)
+                try:
+                    conn_still1.request("GET", "/lan-sync/v1/info", headers={"X-Lan-Sync-Token": "secret123456"})
+                    resp_still1 = conn_still1.getresponse()
+                    resp_still1.read()
+                    self.assertEqual(resp_still1.status, 200)
+                finally:
+                    conn_still1.close()
+
+                # Now complete renewal by writing matching key2 with a bumped mtime.
+                active_key.write_bytes(key2.read_bytes())
+                future_ns2 = future_ns + 10_000_000_000
+                os.utime(active_cert, ns=(future_ns2, future_ns2))
+                os.utime(active_key, ns=(future_ns2, future_ns2))
+                time.sleep(0.02)
+
+                # Next connection automatically reloads and presents cert2!
+                conn2 = http.client.HTTPSConnection("127.0.0.1", port, timeout=2.0, context=ctx2)
+                try:
+                    conn2.request("GET", "/lan-sync/v1/info", headers={"X-Lan-Sync-Token": "secret123456"})
+                    resp2 = conn2.getresponse()
+                    resp2.read()
+                    self.assertEqual(resp2.status, 200)
+                finally:
+                    conn2.close()
+                self.assertTrue(any("Reloaded TLS certificate and key" in line for line in logs), logs)
+
+                # Old CA cert1 no longer validates the rotated cert2.
+                conn_old = http.client.HTTPSConnection("127.0.0.1", port, timeout=2.0, context=ctx1)
+                try:
+                    with self.assertRaises(ssl.SSLError):
+                        conn_old.request("GET", "/lan-sync/v1/info")
+                finally:
+                    conn_old.close()
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                t.join(timeout=2.0)
+
+    def test_atomic_replace_retry_pruned_tombstone_next_seq_and_strict_portable_url(self):
+        # 1) Strict is_portable_url rejects NBSP, whitespace, backslash, C1 controls, and @ in authority.
+        for bad in (
+            "https://example.com/poster\u00a0.jpg",
+            "https://example.com/my poster.jpg",
+            "https://example.com/poster\t.jpg",
+            "https://example.com/poster\u3000.jpg",
+            "https://example.com\\evil.com/poster.jpg",
+            "https://example.com/a\\b.jpg",
+            "https://example.com/poster\x7f.jpg",
+            "https://example.com/poster\x85.jpg",
+            "https://example.com/poster\x9b.jpg",
+            "https://@example.com/poster.jpg",
+        ):
+            self.assertFalse(is_portable_url(bad), repr(bad))
+
+        # 2) _atomic_write_text retries transient PermissionError / Windows sharing errors and cleans up on failure.
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "state.json"
+            real_replace = os.replace
+            calls = {"count": 0}
+
+            def flaky_replace(src, dst):
+                calls["count"] += 1
+                if calls["count"] == 1:
+                    raise PermissionError("locked by antivirus")
+                if calls["count"] == 2:
+                    err = OSError("sharing violation")
+                    err.winerror = 32
+                    raise err
+                return real_replace(src, dst)
+
+            with mock.patch("relay_store.os.replace", side_effect=flaky_replace), mock.patch("relay_store.time.sleep"):
+                relay_store._atomic_write_text(target, '{"ok":true}')
+            self.assertEqual(calls["count"], 3)
+            self.assertEqual(target.read_text(encoding="utf-8"), '{"ok":true}')
+            self.assertEqual(list(Path(tmp).glob(".*.tmp")), [])
+
+            # Exhausting all attempts raises and removes the temporary file.
+            fail_calls = {"count": 0}
+
+            def always_locked(src, dst):
+                fail_calls["count"] += 1
+                err = OSError("access denied")
+                err.winerror = 5
+                raise err
+
+            with mock.patch("relay_store.os.replace", side_effect=always_locked), mock.patch("relay_store.time.sleep"):
+                with self.assertRaises(OSError):
+                    relay_store._atomic_write_text(target, '{"ok":false}')
+            self.assertEqual(fail_calls["count"], relay_store._REPLACE_MAX_ATTEMPTS)
+            self.assertEqual(list(Path(tmp).glob(".*.tmp")), [])
+            self.assertEqual(target.read_text(encoding="utf-8"), '{"ok":true}')
+
+        # 3) changes_since() final page returns nextSeq == latestSeq even when top tombstone was pruned.
+        with tempfile.TemporaryDirectory() as tmp:
+            store = RelayStore(Path(tmp), token_override="secret123456")
+            scope = hashlib.sha256(b"0\nhttps://example.com/sub.json").hexdigest()
+            now_ms = 2_000_000_000_000
+            old_rev = now_ms - TOMBSTONE_PRUNE_AGE_MS - 10_000
+            with mock.patch.object(relay_store, "MAX_RECORDS", 2):
+                live_1 = {
+                    "kind": "history",
+                    "scope": scope,
+                    "key": "s@@@1",
+                    "revision": now_ms - 2,
+                    "device": "a",
+                    "deleted": False,
+                    "value": {"vodName": "A", "createTime": 1, "position": 1, "duration": 10},
+                }
+                live_2 = {
+                    "kind": "history",
+                    "scope": scope,
+                    "key": "s@@@2",
+                    "revision": now_ms - 1,
+                    "device": "a",
+                    "deleted": False,
+                    "value": {"vodName": "B", "createTime": 2, "position": 2, "duration": 10},
+                }
+                top_expired_tomb = {
+                    "kind": "history",
+                    "scope": scope,
+                    "key": "s@@@old_top",
+                    "revision": old_rev,
+                    "device": "a",
+                    "deleted": True,
+                    "value": {},
+                }
+                store.merge_entries([live_1, live_2], "a", now_ms=now_ms)
+                res = store.merge_entries([top_expired_tomb], "a", now_ms=now_ms)
+                # Top tombstone took seq=3 and was pruned immediately; remaining records have max seq=2.
+                self.assertEqual(res["latestSeq"], 3)
+                final_page = store.changes_since(0, limit=10)
+                self.assertFalse(final_page["hasMore"])
+                self.assertEqual(final_page["latestSeq"], 3)
+                self.assertEqual(final_page["changes"][-1]["seq"], 2)
+                self.assertEqual(final_page["nextSeq"], 3)
+
+    def test_logging_sanitization_oserror_500_windows_sockets_semaphore_and_graceful_shutdown(self):
+        import lan_sync_relay
+        import relay_server
+
+        # 1) _configure_utf8_stdio reconfigures stdout/stderr safely and ignores stream errors.
+        class FakeStream:
+            def __init__(self, fail: bool = False):
+                self.fail = fail
+                self.calls: list[dict[str, str]] = []
+
+            def reconfigure(self, **kwargs):
+                if self.fail:
+                    raise OSError("not supported")
+                self.calls.append(kwargs)
+
+        fake_out = FakeStream()
+        fake_err = FakeStream(fail=True)
+        with mock.patch.object(sys, "stdout", fake_out), mock.patch.object(sys, "stderr", fake_err):
+            lan_sync_relay._configure_utf8_stdio()
+        self.assertEqual(fake_out.calls, [{"encoding": "utf-8", "errors": "replace"}])
+
+        # 2) Raw scanner bytes (0x80..0xFF) & log injection sanitized; throwing log_fn never aborts HTTP response.
+        with tempfile.TemporaryDirectory() as tmp:
+            store = RelayStore(Path(tmp), token_override="secret123456")
+            logs: list[str] = []
+            srv = RelayHttpServer(("127.0.0.1", 0), store, name="LogSafe-PC", log_fn=logs.append)
+            port = srv.server_address[1]
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            try:
+                raw_sock = socket.create_connection(("127.0.0.1", port), timeout=2.0)
+                try:
+                    raw_sock.sendall(b"GET /scan/\x80\xff\x9b\x07 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+                    chunks = []
+                    while True:
+                        c = raw_sock.recv(4096)
+                        if not c:
+                            break
+                        chunks.append(c)
+                    raw_resp = b"".join(chunks)
+                    self.assertIn(b"404", raw_resp)
+                    self.assertIn(b"NOT_FOUND", raw_resp)
+                finally:
+                    raw_sock.close()
+
+                self.assertTrue(logs)
+                for line in logs:
+                    self.assertTrue(all(0x20 <= ord(ch) <= 0x7E for ch in line), repr(line))
+
+                # Throwing log_fn must never prevent sending 200 OK.
+                def exploding_log(_msg: str) -> None:
+                    raise UnicodeEncodeError("gbk", "x", 0, 1, "illegal multibyte sequence")
+
+                with mock.patch.object(srv, "log_fn", exploding_log):
+                    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=2.0)
+                    try:
+                        conn.request("GET", "/lan-sync/v1/info")
+                        resp = conn.getresponse()
+                        info = json.loads(resp.read().decode("utf-8"))
+                        self.assertEqual(resp.status, 200)
+                        self.assertEqual(info["name"], "LogSafe-PC")
+                    finally:
+                        conn.close()
+
+                # Unexpected OSError during store.merge_entries returns JSON 500 INTERNAL_ERROR instead of 0-byte drop.
+                push_body = json.dumps(
+                    {
+                        "protocol": 1,
+                        "fromNodeId": "peer1",
+                        "entries": [
+                            {
+                                "kind": "history",
+                                "scope": "a" * 64,
+                                "key": "s@@@1",
+                                "revision": 100,
+                                "device": "peer1",
+                                "deleted": False,
+                                "value": {"vodName": "Show", "createTime": 100, "position": 10, "duration": 100},
+                            }
+                        ],
+                    }
+                ).encode("utf-8")
+                with mock.patch.object(store, "merge_entries", side_effect=OSError(errno.ENOSPC, "No space left")):
+                    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=2.0)
+                    try:
+                        conn.request(
+                            "POST",
+                            "/lan-sync/v1/history/changes",
+                            body=push_body,
+                            headers={"Content-Type": "application/json", "X-Lan-Sync-Token": "secret123456"},
+                        )
+                        resp = conn.getresponse()
+                        body = json.loads(resp.read().decode("utf-8"))
+                        self.assertEqual(resp.status, 500)
+                        self.assertEqual(body["error"], "INTERNAL_ERROR")
+                    finally:
+                        conn.close()
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                t.join(timeout=2.0)
+
+        # 3) Windows (os.name == "nt") disables SO_REUSEADDR and sets SO_EXCLUSIVEADDRUSE when available.
+        with tempfile.TemporaryDirectory() as tmp:
+            store = RelayStore(Path(tmp), token_override="secret123456")
+            recorded_opts: list[tuple[int, int, int]] = []
+            real_socket_cls = socket.socket
+
+            class SpySocket(real_socket_cls):
+                def setsockopt(self, level: int, optname: int, value: int, *args):
+                    recorded_opts.append((level, optname, value))
+                    if optname == 0x5A5A:
+                        return
+                    return super().setsockopt(level, optname, value, *args)
+
+            with (
+                mock.patch.object(os, "name", "nt"),
+                mock.patch.object(socket, "SO_EXCLUSIVEADDRUSE", 0x5A5A, create=True),
+                mock.patch("socket.socket", SpySocket),
+                mock.patch("relay_server.socket.socket", SpySocket),
+            ):
+                srv_nt = RelayHttpServer(("127.0.0.1", 0), store, name="WinSock")
+                udp_nt = DiscoveryResponder(0, store, name="WinSock", http_port=srv_nt.server_address[1], bind_host="127.0.0.1")
+                udp_nt.start()
+                try:
+                    self.assertFalse(srv_nt.allow_reuse_address)
+                finally:
+                    udp_nt.stop()
+                    srv_nt.server_close()
+
+            reuse_calls = [o for o in recorded_opts if o[0] == socket.SOL_SOCKET and o[1] == socket.SO_REUSEADDR]
+            excl_calls = [o for o in recorded_opts if o[0] == socket.SOL_SOCKET and o[1] == 0x5A5A and o[2] == 1]
+            self.assertEqual(reuse_calls, [])
+            self.assertEqual(len(excl_calls), 2)
+
+        # 4) Bounded concurrency semaphore rejects excess connections cleanly without thread exhaustion.
+        with tempfile.TemporaryDirectory() as tmp:
+            store = RelayStore(Path(tmp), token_override="secret123456")
+            srv_lim = RelayHttpServer(
+                ("127.0.0.1", 0),
+                store,
+                name="Limited-PC",
+                max_concurrent_requests=2,
+                shutdown_join_timeout=1.0,
+            )
+            port_lim = srv_lim.server_address[1]
+            t_lim = threading.Thread(target=srv_lim.serve_forever, daemon=True)
+            t_lim.start()
+            s1 = s2 = s3 = None
+            try:
+                # Hold 2 slots open with partial HTTP requests.
+                s1 = socket.create_connection(("127.0.0.1", port_lim), timeout=2.0)
+                s2 = socket.create_connection(("127.0.0.1", port_lim), timeout=2.0)
+                s1.sendall(b"GET /lan-sync/v1/info HTTP/1.1\r\n")
+                s2.sendall(b"GET /lan-sync/v1/info HTTP/1.1\r\n")
+                # Wait briefly until both slots are acquired by worker threads.
+                deadline = time.monotonic() + 2.0
+                while time.monotonic() < deadline:
+                    with srv_lim._threads_lock:
+                        if len(srv_lim._active_threads) == 2:
+                            break
+                    time.sleep(0.01)
+
+                # 3rd connection exceeds semaphore=2 and is closed immediately by the server.
+                s3 = socket.create_connection(("127.0.0.1", port_lim), timeout=2.0)
+                s3.settimeout(1.5)
+                try:
+                    data = s3.recv(1024)
+                    self.assertEqual(data, b"")
+                except ConnectionResetError:
+                    pass
+                s3.close()
+                s3 = None
+
+                # Finish s1 and s2; wait until both worker threads drain and release semaphore slots.
+                s1.sendall(b"Host: 127.0.0.1\r\n\r\n")
+                s2.sendall(b"Host: 127.0.0.1\r\n\r\n")
+                self.assertIn(b"200", s1.recv(4096))
+                self.assertIn(b"200", s2.recv(4096))
+                s1.close()
+                s2.close()
+                s1 = s2 = None
+
+                drain_deadline = time.monotonic() + 2.0
+                while time.monotonic() < drain_deadline:
+                    with srv_lim._threads_lock:
+                        if len(srv_lim._active_threads) == 0:
+                            break
+                    time.sleep(0.01)
+                with srv_lim._threads_lock:
+                    self.assertEqual(len(srv_lim._active_threads), 0)
+
+                conn_after = http.client.HTTPConnection("127.0.0.1", port_lim, timeout=2.0)
+                try:
+                    conn_after.request("GET", "/lan-sync/v1/info")
+                    resp_after = conn_after.getresponse()
+                    resp_after.read()
+                    self.assertEqual(resp_after.status, 200)
+                finally:
+                    conn_after.close()
+
+                drain_deadline2 = time.monotonic() + 2.0
+                while time.monotonic() < drain_deadline2:
+                    with srv_lim._threads_lock:
+                        if len(srv_lim._active_threads) == 0:
+                            break
+                    time.sleep(0.01)
+                with srv_lim._threads_lock:
+                    self.assertEqual(len(srv_lim._active_threads), 0)
+
+                # Thread.start() failure must not register an unstarted thread and must release semaphore + close socket.
+                fake_req = mock.Mock()
+                with (
+                    mock.patch.object(threading.Thread, "start", side_effect=RuntimeError("thread limit")),
+                    mock.patch.object(srv_lim, "shutdown_request") as mock_shutdown_req,
+                ):
+                    with self.assertRaises(RuntimeError):
+                        srv_lim.process_request(fake_req, ("127.0.0.1", 55555))
+                mock_shutdown_req.assert_called_once_with(fake_req)
+                with srv_lim._threads_lock:
+                    self.assertEqual(len(srv_lim._active_threads), 0)
+                # Semaphore slot was cleanly released (both slots still available).
+                self.assertTrue(srv_lim._request_semaphore.acquire(blocking=False))
+                self.assertTrue(srv_lim._request_semaphore.acquire(blocking=False))
+                self.assertFalse(srv_lim._request_semaphore.acquire(blocking=False))
+                srv_lim._request_semaphore.release()
+                srv_lim._request_semaphore.release()
+            finally:
+                for sock in (s1, s2, s3):
+                    if sock is not None:
+                        sock.close()
+                srv_lim.shutdown()
+                srv_lim.server_close()
+                t_lim.join(timeout=2.0)
+
+        # 5) Client disconnects during readline()/parse/flush outside method() return cleanly without stderr tracebacks.
+        with tempfile.TemporaryDirectory() as tmp:
+            store = RelayStore(Path(tmp), token_override="secret123456")
+            srv_disc = RelayHttpServer(("127.0.0.1", 0), store, name="Disc-PC")
+            try:
+                handler = RelayRequestHandler.__new__(RelayRequestHandler)
+                handler.server = srv_disc
+                handler.client_address = ("127.0.0.1", 43210)
+                handler.close_connection = False
+                handler.rfile = mock.Mock()
+                handler.wfile = mock.Mock()
+                handler.rfile.readline.side_effect = ConnectionResetError("peer reset during readline")
+                handler.handle_one_request()
+                self.assertTrue(handler.close_connection)
+
+                handler2 = RelayRequestHandler.__new__(RelayRequestHandler)
+                handler2.server = srv_disc
+                handler2.client_address = ("127.0.0.1", 43211)
+                handler2.close_connection = False
+                handler2.rfile = mock.Mock()
+                handler2.wfile = mock.Mock()
+                handler2.rfile.readline.return_value = b"GET /lan-sync/v1/info HTTP/1.1\r\n"
+                handler2.parse_request = mock.Mock(return_value=True)
+                handler2.command = "GET"
+                handler2.path = "/lan-sync/v1/info"
+                handler2.headers = mock.Mock()
+                handler2.headers.get_all.return_value = None
+                handler2.do_GET = mock.Mock()
+                handler2.wfile.flush.side_effect = BrokenPipeError("peer reset during flush")
+                handler2.handle_one_request()
+                self.assertTrue(handler2.close_connection)
+            finally:
+                srv_disc.server_close()
+
+        # 6) Graceful shutdown waits for in-flight POST write before server_close() returns.
+        with tempfile.TemporaryDirectory() as tmp:
+            store = RelayStore(Path(tmp), token_override="secret123456")
+            srv_grace = RelayHttpServer(("127.0.0.1", 0), store, name="Graceful-PC", shutdown_join_timeout=3.0)
+            port_g = srv_grace.server_address[1]
+            t_g = threading.Thread(target=srv_grace.serve_forever, daemon=True)
+            t_g.start()
+
+            entered_merge = threading.Event()
+            orig_merge = store.merge_entries
+
+            def slow_merge(*args, **kwargs):
+                entered_merge.set()
+                time.sleep(0.15)
+                return orig_merge(*args, **kwargs)
+
+            post_result: dict[str, int | None] = {"status": None}
+
+            def do_post_client():
+                body = json.dumps(
+                    {
+                        "protocol": 1,
+                        "fromNodeId": "peer-grace",
+                        "entries": [
+                            {
+                                "kind": "history",
+                                "scope": "c" * 64,
+                                "key": "s@@@grace",
+                                "revision": 999,
+                                "device": "peer-grace",
+                                "deleted": False,
+                                "value": {"vodName": "Graceful", "createTime": 999, "position": 50, "duration": 100},
+                            }
+                        ],
+                    }
+                ).encode("utf-8")
+                conn = http.client.HTTPConnection("127.0.0.1", port_g, timeout=3.0)
+                try:
+                    conn.request(
+                        "POST",
+                        "/lan-sync/v1/history/changes",
+                        body=body,
+                        headers={"Content-Type": "application/json", "X-Lan-Sync-Token": "secret123456"},
+                    )
+                    resp = conn.getresponse()
+                    resp.read()
+                    post_result["status"] = resp.status
+                finally:
+                    conn.close()
+
+            with mock.patch.object(store, "merge_entries", side_effect=slow_merge):
+                client_th = threading.Thread(target=do_post_client)
+                client_th.start()
+                self.assertTrue(entered_merge.wait(timeout=2.0))
+                srv_grace.shutdown()
+                srv_grace.server_close()
+                # server_close() must have waited for the in-flight POST write to finish!
+                self.assertEqual(store.latest_seq, 1)
+                client_th.join(timeout=2.0)
+                t_g.join(timeout=2.0)
+            self.assertEqual(post_result["status"], 200)
+
 
 if __name__ == "__main__":
     unittest.main()
