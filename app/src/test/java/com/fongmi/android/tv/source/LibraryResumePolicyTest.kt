@@ -620,6 +620,276 @@ class LibraryResumePolicyTest {
         assertEquals(3, specialsHistory.mediaEpisode)
     }
 
+    @Test
+    fun selectSavedEpisodeKeepsSavedSourceAcrossBareSeasonVariantRenamedFlagAndMultiEdition() {
+        // 1. Season 2 TMDB target on a saved source whose title omits "第二季" (implicit season=1) with bare "第05集"
+        val bareSeason2Source = vod(
+            "siteA", "vod-s2", "庆余年",
+            flag("夸克", "第01集" to "q-1", "第05集" to "q-5", "第06集" to "q-6")
+        )
+        val s2History = History().apply {
+            key = "siteA@@@vod-s2@@@1"
+            vodName = "庆余年"
+            vodFlag = "夸克"
+            vodRemarks = "第05集"
+            episodeUrl = ""
+            mediaRef = "tmdb:tv:91363"
+            mediaSeason = 2
+            mediaEpisode = 5
+            position = 900_000L
+            duration = 2_700_000L
+        }
+        val barePicked = LibraryResumePolicy.selectSavedEpisode(
+            bareSeason2Source, s2History, false, EpisodeTarget.coordinate(2, 5), 2
+        )
+        assertNotNull(barePicked)
+        assertEquals("q-5", barePicked!!.episode().url)
+        // Explicit click on Ep 6 must NOT be hijacked by saved Ep 5.
+        assertNull(LibraryResumePolicy.selectSavedEpisode(bareSeason2Source, s2History, false, EpisodeTarget.coordinate(2, 6), 2))
+
+        // 2. Variant / Part / Air-date label on the saved source with TMDB coordinate target
+        val variantSource = vod(
+            "siteA", "vod-var", "某剧",
+            flag("线路1", "第05集(会员加长版)" to "v-5", "第06集(会员加长版)" to "v-6")
+        )
+        val variantHistory = History().apply {
+            key = "siteA@@@vod-var@@@1"
+            vodName = "某剧"
+            vodFlag = "线路1"
+            vodRemarks = "第05集(会员加长版)"
+            episodeUrl = "v-5"
+            mediaRef = "tmdb:tv:202"
+            mediaSeason = 1
+            mediaEpisode = 5
+        }
+        val variantPicked = LibraryResumePolicy.selectSavedEpisode(
+            variantSource, variantHistory, false, EpisodeTarget.coordinate(1, 5), 1
+        )
+        assertNotNull(variantPicked)
+        assertEquals("v-5", variantPicked!!.episode().url)
+
+        // 3. Spider renamed flag slightly ("夸克原画" -> "夸克原画#1") and rotated URL
+        val renamedFlagSource = vod(
+            "siteA", "vod-ren", "三体",
+            flag("UC普通", "第05集" to "uc-5"),
+            flag("夸克原画#1", " 第05集 " to "qk-5-fresh")
+        )
+        val renamedFlagHistory = History().apply {
+            key = "siteA@@@vod-ren@@@1"
+            vodName = "三体"
+            vodFlag = "夸克原画"
+            vodRemarks = "第05集"
+            episodeUrl = "qk-5-expired"
+            mediaRef = "tmdb:tv:303"
+            mediaSeason = 1
+            mediaEpisode = 5
+        }
+        val renamedPicked = LibraryResumePolicy.selectSavedEpisode(
+            renamedFlagSource, renamedFlagHistory, false, EpisodeTarget.coordinate(1, 5), 1
+        )
+        assertNotNull(renamedPicked)
+        assertEquals("夸克原画#1", renamedPicked!!.flag().flag)
+        assertEquals("qk-5-fresh", renamedPicked.episode().url)
+
+        // 4. Multi-edition ambiguity on saved flag after label reformatted on refresh -> prefer matching edition
+        val multiEditionSource = vod(
+            "siteA", "vod-ed", "三体",
+            flag("夸克", "S01E05 4K SDR.mkv" to "sdr-5", "S01E05 4K HDR.mkv" to "hdr-5")
+        )
+        val editionHistory = History().apply {
+            key = "siteA@@@vod-ed@@@1"
+            vodName = "三体"
+            vodFlag = "夸克"
+            vodRemarks = "三体 S01E05 4K HDR"
+            episodeUrl = ""
+            mediaRef = "tmdb:tv:303"
+            mediaSeason = 1
+            mediaEpisode = 5
+        }
+        val editionPicked = LibraryResumePolicy.selectSavedEpisode(
+            multiEditionSource, editionHistory, false, EpisodeTarget.coordinate(1, 5), 1
+        )
+        assertNotNull(editionPicked)
+        assertEquals("hdr-5", editionPicked!!.episode().url)
+
+        // 5. Failed saved flag excluded -> falls over to sibling flag on the SAME saved source
+        val siblingSource = vod(
+            "siteA", "vod-sib", "三体",
+            flag("线路1", "第05集" to "dead-5"),
+            flag("线路2", "第05集" to "alive-5")
+        )
+        val siblingHistory = History().apply {
+            key = "siteA@@@vod-sib@@@1"
+            vodName = "三体"
+            vodFlag = "线路1"
+            vodRemarks = "第05集"
+            episodeUrl = "dead-5"
+            mediaRef = "tmdb:tv:303"
+            mediaSeason = 1
+            mediaEpisode = 5
+        }
+        val siblingPicked = LibraryResumePolicy.selectSavedEpisode(
+            siblingSource, siblingHistory, false, EpisodeTarget.coordinate(1, 5), 1, setOf("线路1")
+        )
+        assertNotNull(siblingPicked)
+        assertEquals("线路2", siblingPicked!!.flag().flag)
+        assertEquals("alive-5", siblingPicked.episode().url)
+
+        // 6. Multi-cut movie where flag name changed on refresh still resumes exact saved cut on saved source
+        val movieSource = vod(
+            "siteA", "vod-m", "Film",
+            flag("夸克2", "影院版" to "cut-a", "导演剪辑版" to "cut-b")
+        ).apply { typeName = "电影" }
+        val movieHistory = History().apply {
+            key = "siteA@@@vod-m@@@1"
+            vodName = "Film"
+            vodFlag = "夸克1"
+            vodRemarks = "导演剪辑版"
+            episodeUrl = ""
+        }
+        val moviePicked = LibraryResumePolicy.selectSavedEpisode(movieSource, movieHistory, true, null, null)
+        assertNotNull(moviePicked)
+        assertEquals("cut-b", moviePicked!!.episode().url)
+    }
+
+    @Test
+    fun selectSavedEpisodeEnforcesMixedSeasonSubtitleGeneratedCrossFlagAndPreparedGuards() {
+        // 1. Mixed-season source and explicit Season-1 source must NOT relax bare Season 1 episodes as Season 2
+        val mixedSource = vod(
+            "siteA", "vod-mix", "庆余年",
+            flag("线路1", "S02E05" to "s2-5"),
+            flag("线路2", "第05集" to "s1-5-bare")
+        )
+        assertFalse(LibraryResumePolicy.canRelaxBareSeason(mixedSource, 2))
+        val mixedHistory = History().apply {
+            key = "siteA@@@vod-mix@@@1"
+            vodName = "庆余年"
+            vodFlag = "线路1"
+            vodRemarks = "S02E05"
+            episodeUrl = "s2-5"
+            mediaRef = "tmdb:tv:91363"
+            mediaSeason = 2
+            mediaEpisode = 5
+        }
+        assertNull(
+            LibraryResumePolicy.selectSavedEpisode(
+                mixedSource, mixedHistory, false, EpisodeTarget.coordinate(2, 5), 2, setOf("线路1")
+            )
+        )
+
+        val explicitS1Source = vod(
+            "siteA", "vod-s1", "庆余年 第一季",
+            flag("线路1", "第05集" to "s1-5")
+        )
+        assertFalse(LibraryResumePolicy.canRelaxBareSeason(explicitS1Source, 2))
+
+        // 2. Subtitle/torrent files must NEVER be selected, and Step 4 stays on multi-edition saved flag instead of jumping to sibling flag
+        val subAndSiblingSource = vod(
+            "siteA", "vod-sub", "三体",
+            flag("夸克", "Show.S01E05.4K.HDR.srt" to "sub-5", "Show.S01E05.4K.SDR.mkv" to "sdr-5", "Show.S01E05.4K.HDR.mkv" to "hdr-5"),
+            flag("UC", "Show.S01E05.1080p.mkv" to "uc-5")
+        )
+        val hdrHistory = History().apply {
+            key = "siteA@@@vod-sub@@@1"
+            vodName = "三体"
+            vodFlag = "夸克"
+            vodRemarks = "三体 S01E05 4K HDR"
+            episodeUrl = ""
+            mediaRef = "tmdb:tv:303"
+            mediaSeason = 1
+            mediaEpisode = 5
+        }
+        val hdrPicked = LibraryResumePolicy.selectSavedEpisode(
+            subAndSiblingSource, hdrHistory, false, EpisodeTarget.coordinate(1, 5), 1
+        )
+        assertNotNull(hdrPicked)
+        assertEquals("夸克", hdrPicked!!.flag().flag)
+        assertEquals("hdr-5", hdrPicked.episode().url)
+
+        // 3. Generated positional label ("05") must NOT jump across unrelated flags when savedFlag is excluded
+        val genEpA = Episode.create("05", "dead-5").apply { isGeneratedLabel = true }
+        val genEpB = Episode.create("05", "other-5").apply { isGeneratedLabel = true }
+        val genSource = Vod().apply {
+            name = "Show"; id = "gen2"; site = Site.get("siteA", "SiteA")
+            flags = listOf(
+                Flag("线路1").apply { episodes.add(genEpA) },
+                Flag("线路2").apply { episodes.add(genEpB) }
+            )
+        }
+        val genHistory = History().apply {
+            key = "siteA@@@gen2@@@1"
+            vodName = "Show"
+            vodFlag = "线路1"
+            vodRemarks = "05"
+            episodeUrl = "dead-5"
+            isEpisodeLabelGenerated = true
+        }
+        assertNull(
+            LibraryResumePolicy.selectSavedEpisode(
+                genSource, genHistory, false, EpisodeTarget.of(genHistory.episode, null), null, setOf("线路1")
+            )
+        )
+        assertNull(LibraryResumePolicy.selectSavedEpisode(genSource, genHistory, true, null, null, setOf("线路1")))
+
+        // 4. Reused saved URL now pointing to conflicting non-isApiSafe episode ("第6集(会员加长版)") when target is E5 must be rejected
+        val shiftedUrlSource = vod(
+            "siteA", "vod-shift", "某剧",
+            flag("线路1", "第6集(会员加长版)" to "reused-url")
+        )
+        val shiftedHistory = History().apply {
+            key = "siteA@@@vod-shift@@@1"
+            vodName = "某剧"
+            vodFlag = "线路1"
+            vodRemarks = "第5集(会员加长版)"
+            episodeUrl = "reused-url"
+            mediaRef = "tmdb:tv:404"
+            mediaSeason = 1
+            mediaEpisode = 5
+        }
+        assertNull(
+            LibraryResumePolicy.selectSavedEpisode(
+                shiftedUrlSource, shiftedHistory, false, EpisodeTarget.coordinate(1, 5), 1
+            )
+        )
+
+        // 5. Rotated URL + minor zero-padding reformat on a variant episode ("第05集(会员加长版)" -> "第5集(会员加长版)") stays on saved source
+        val reformattedVariantSource = vod(
+            "siteA", "vod-var2", "某剧",
+            flag("线路1", "第5集(会员加长版)" to "fresh-v5")
+        )
+        val reformattedVariantHistory = History().apply {
+            key = "siteA@@@vod-var2@@@1"
+            vodName = "某剧"
+            vodFlag = "线路1"
+            vodRemarks = "第05集(会员加长版)"
+            episodeUrl = "expired-v5"
+            mediaRef = "tmdb:tv:404"
+            mediaSeason = 1
+            mediaEpisode = 5
+        }
+        val reformattedPicked = LibraryResumePolicy.selectSavedEpisode(
+            reformattedVariantSource, reformattedVariantHistory, false, EpisodeTarget.coordinate(1, 5), 1
+        )
+        assertNotNull(reformattedPicked)
+        assertEquals("fresh-v5", reformattedPicked!!.episode().url)
+
+        // 6. matchesPreparedEpisode rejects stale Ep 5 prefetch when focus moved to Ep 10, while accepting Ep 5 on renamed/bare-S2 saved source
+        val bareS2Flag = flag("夸克原画#1", "第05集" to "q-5")
+        val bareS2 = vod("siteA", "vod-s2", "庆余年", bareS2Flag)
+        val s2Hist = History().apply {
+            key = "siteA@@@vod-s2@@@1"
+            vodName = "庆余年"
+            vodFlag = "夸克原画"
+            vodRemarks = "第05集"
+            episodeUrl = ""
+            mediaRef = "tmdb:tv:91363"
+            mediaSeason = 2
+            mediaEpisode = 5
+        }
+        assertTrue(LibraryResumePolicy.matchesPreparedEpisode(s2Hist, EpisodeTarget.coordinate(2, 5), 2, bareS2, bareS2Flag, bareS2Flag.episodes[0]))
+        assertFalse(LibraryResumePolicy.matchesPreparedEpisode(s2Hist, EpisodeTarget.coordinate(2, 10), 2, bareS2, bareS2Flag, bareS2Flag.episodes[0]))
+    }
+
     private fun flag(name: String, vararg items: Pair<String, String>): Flag = Flag(name).apply {
         episodes.addAll(items.map { Episode.create(it.first, it.second) })
     }

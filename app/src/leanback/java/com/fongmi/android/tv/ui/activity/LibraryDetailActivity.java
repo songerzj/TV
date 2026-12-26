@@ -89,6 +89,7 @@ public final class LibraryDetailActivity extends BaseActivity implements Library
     private SiteViewModel siteActions;
     private List<Vod> sourceFolders = List.of();
     private Vod work, originalSource, preparedSource, playingSource;
+    private Flag playingFlag;
     private DiscoverMediaKey key;
     private LibraryMedia.Metadata metadata;
     private LibraryMedia.Extras extras;
@@ -102,7 +103,7 @@ public final class LibraryDetailActivity extends BaseActivity implements Library
     private int selectedSeason = 1, originalPage, catalogPage, logoIndex, logoGeneration;
     private Integer selectedEpisode, focusedEpisode;
     private boolean episodesLoading, episodesError, resourcesError, renderQueued, cataloguePositioned, keptState;
-    private boolean extrasRequested, extrasDemanded, showMore, resumeRequested, sourceSearching, pendingAutoplay, metadataError;
+    private boolean extrasRequested, extrasDemanded, showMore, resumeRequested, preserveResumeSource, seasonSwitched, sourceSearching, pendingAutoplay, metadataError;
     private boolean identityLocked, playbackActive, manualPlayback, originalEpisodeSelection;
     private boolean focusRestorePending, restoreResourceFocus, fallbackPending, fallbackSeasonChanged, logoFallback;
     private Vod versionsSource;
@@ -125,6 +126,7 @@ public final class LibraryDetailActivity extends BaseActivity implements Library
         History previousHistory = history;
         if (validReturned) {
             history = returned;
+            seasonSwitched = false;
         } else {
             History stored = findWorkHistory(work, reference, VodConfig.getCid());
             history = LibraryResumePolicy.acceptReturnedHistory(history, returned, reference, stored);
@@ -137,7 +139,7 @@ public final class LibraryDetailActivity extends BaseActivity implements Library
         configureResources();
         if (result.getResultCode() == VideoActivity.RESULT_LIBRARY_FAILURE) {
             int message = VideoActivity.libraryFailure(result.getData());
-            resources.playbackFailed(playingSource, message);
+            resources.playbackFailed(playingSource, playingFlag, message, !manualPlayback);
             if (manualPlayback) {
                 pendingAutoplay = false;
                 Notify.show(message);
@@ -213,11 +215,16 @@ public final class LibraryDetailActivity extends BaseActivity implements Library
         uiIdentity = reference;
         history = findWorkHistory(work, reference, VodConfig.getCid());
         String received = getIntent().getStringExtra("resumeHistory");
-        if (received != null) { history = History.objectFrom(received); resumeRequested = true; }
+        if (received != null) {
+            if (history == null || saved == null) history = History.objectFrom(received);
+            if (saved == null) resumeRequested = preserveResumeSource = true;
+        }
         applyHistorySelection();
         if (saved != null) {
             selectedSeason = saved.getInt("season", selectedSeason);
             selectedEpisode = saved.containsKey("episode") ? saved.getInt("episode") : selectedEpisode;
+            preserveResumeSource = saved.getBoolean("preserveResumeSource", false);
+            seasonSwitched = saved.getBoolean("seasonSwitched", false);
             originalPage = saved.getInt("originalPage"); catalogPage = saved.getInt("catalogPage");
             cataloguePositioned = saved.containsKey("catalogPage");
             restoreFocusKey = saved.getString("focus", "play");
@@ -239,7 +246,8 @@ public final class LibraryDetailActivity extends BaseActivity implements Library
             @Override public void onAction(String action, String itemKey) { handleAction(action, itemKey); }
             @Override public void onFocused(String itemKey) { handleFocus(itemKey); }
         });
-        bindWork(); configureResources(); resources.start(); loadMetadata(); resources.browse(originalSource);
+        bindWork(); configureResources(); resources.start(); loadMetadata();
+        if (originalSource != null && !resources.isSelecting()) resources.browse(originalSource);
         focusAfterRender(restoreFocusKey);
     }
 
@@ -792,7 +800,7 @@ public final class LibraryDetailActivity extends BaseActivity implements Library
         new MaterialAlertDialogBuilder(this).setSingleChoiceItems(labels, current, (dialog, index) -> {
             clearVersions(false);
             folders.dismiss(false);
-            dialog.dismiss(); selectedSeason = metadata.seasons().get(index).number(); selectedEpisode = focusedEpisode = null;
+            dialog.dismiss(); preserveResumeSource = false; seasonSwitched = true; selectedSeason = metadata.seasons().get(index).number(); selectedEpisode = focusedEpisode = null;
             episodes = List.of(); catalogPage = 0; cataloguePositioned = false; linkPrefetch.clear(); resources.cancelSelection(); pendingAutoplay = false;
             configureResources(); bindSeriesStatus(); resources.start(); loadEpisodes(); focusAfterRender("season");
         }).show();
@@ -977,7 +985,7 @@ public final class LibraryDetailActivity extends BaseActivity implements Library
                     if (!detail.getOverview().isEmpty()) work.setContent(detail.getOverview());
                     work.setYear(detail.getYear()); work.setArea(detail.getCountries()); work.setRemarks(detail.getRating());
                     bindLogo(value);
-                    if (!identityLocked && !movie() && value.seasons().stream().noneMatch(season -> season.number() == selectedSeason)) selectedSeason = value.seasons().stream().filter(season -> season.number() > 0).mapToInt(LibraryMedia.Season::number).min().orElse(1);
+                    if (!identityLocked && !resumeRequested && !movie() && value.seasons().stream().noneMatch(season -> season.number() == selectedSeason)) selectedSeason = value.seasons().stream().filter(season -> season.number() > 0).mapToInt(LibraryMedia.Season::number).min().orElse(1);
                     bindWork(); renderPeople();
                     if (!resources.isSelecting() && !playbackActive) { configureResources(); resources.refresh(); }
                     loadEpisodes();
@@ -1040,7 +1048,7 @@ public final class LibraryDetailActivity extends BaseActivity implements Library
         Set<Integer> catalogSeasons = metadata == null || key == null ? Set.of() : Set.copyOf(metadata.seasons().stream()
                 .map(LibraryMedia.Season::number).filter(number -> number > 0).toList());
         resources.metadata(work.getName(), metadata == null ? (work.getOriginalName().isEmpty() ? List.of() : List.of(work.getOriginalName())) : metadata.aliases(),
-                work.getYear(), movie(), movie() ? null : selectedSeason, history, key == null ? originalSource : null, catalogSeasons);
+                work.getYear(), movie(), movie() ? null : selectedSeason, history, key == null ? originalSource : null, catalogSeasons, preserveResumeSource);
     }
 
     @Override public void onSourceDetail(Vod source) {
@@ -1048,7 +1056,7 @@ public final class LibraryDetailActivity extends BaseActivity implements Library
         if (isInactive() || key != null) return;
         work = source;
         bindWork(); renderOriginalEpisodes(source);
-        if (!resources.isSelecting() && !playbackActive) { configureResources(); resources.refresh(); }
+        if (!resources.isSelecting() && !resources.isPreparing() && !playbackActive) { configureResources(); resources.refresh(); }
         if (!identityLocked) loadMetadata();
     }
 
@@ -1088,10 +1096,17 @@ public final class LibraryDetailActivity extends BaseActivity implements Library
 
     private EpisodeTarget episodeTarget(boolean updateSelection) {
         if (movie()) return null;
-        if (key == null && selectedEpisode == null && LibraryResumePolicy.hasSavedEpisode(history)) {
+        Integer savedSeason = LibraryResumePolicy.resolveSeason(history);
+        boolean matchesUnnumberedTmdb = LibraryResumePolicy.resolveEpisodeNumber(history) == null
+                && (savedSeason != null ? savedSeason == selectedSeason : (!seasonSwitched && selectedSeason == 1));
+        boolean useSavedEpisode = selectedEpisode == null && LibraryResumePolicy.hasSavedEpisode(history)
+                && (key == null || matchesUnnumberedTmdb);
+        if (useSavedEpisode) {
             if (updateSelection) originalEpisodeSelection = true;
             Integer sourceSeason = originalSource == null ? null : MediaMatcher.identity(originalSource).getSeason();
-            return EpisodeTarget.of(history.getEpisode(), sourceSeason != null ? sourceSeason : LibraryResumePolicy.resolveSeason(history));
+            Integer resolvedSeason = sourceSeason != null ? sourceSeason : savedSeason;
+            if (resolvedSeason == null && key != null) resolvedSeason = selectedSeason;
+            return EpisodeTarget.of(history.getEpisode(), resolvedSeason);
         }
         int number = selectedEpisode == null ? 1 : selectedEpisode;
         if (updateSelection) selectedEpisode = number;
@@ -1122,7 +1137,10 @@ public final class LibraryDetailActivity extends BaseActivity implements Library
     @Override public void onPrepared(Vod source, Flag flag, Episode episode) {
         if (isInactive() || versionsSource != null || folders.isOpen() || !hasWindowFocus() || playbackActive || pendingAutoplay) return;
         EpisodeTarget current = preparationTarget();
-        if (current != null && !current.matches(episode, com.fongmi.android.tv.source.SmartSourceSelector.implicitEpisodeSeason(source))) return;
+        boolean matchesSaved = LibraryResumePolicy.matchesPreparedEpisode(
+                history, current, movie() ? null : selectedSeason, source, flag, episode
+        );
+        if (current != null && !matchesSaved && !current.matches(episode, com.fongmi.android.tv.source.SmartSourceSelector.implicitEpisodeSeason(source))) return;
         preparedSource = source;
         linkPrefetch.prepare(reference, source, flag, episode, this::updatePlay);
         updateResourceSelection();
@@ -1148,6 +1166,7 @@ public final class LibraryDetailActivity extends BaseActivity implements Library
     @Override public void onSelected(Vod source, Flag flag, Episode episode) {
         if (isInactive() || playbackActive) return;
         playingSource = source;
+        playingFlag = flag;
         pendingAutoplay = fallbackPending = fallbackSeasonChanged = false;
         playbackActive = identityLocked = true;
         Integer playSeason = key == null || movie() || selectedEpisode == null ? null : selectedSeason;
@@ -1230,6 +1249,8 @@ public final class LibraryDetailActivity extends BaseActivity implements Library
 
     @Override protected void onSaveInstanceState(Bundle state) {
         state.putInt("season", selectedSeason); if (selectedEpisode != null) state.putInt("episode", selectedEpisode);
+        state.putBoolean("preserveResumeSource", preserveResumeSource);
+        state.putBoolean("seasonSwitched", seasonSwitched);
         state.putInt("originalPage", originalPage); state.putInt("catalogPage", catalogPage);
         state.putString("focus", versionsSource != null ? versionsSourceKey() : binding.libraryRoot.focusedKey());
         super.onSaveInstanceState(state);

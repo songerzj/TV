@@ -130,32 +130,119 @@ object LibraryResumePolicy {
         return false
     }
 
+    private val NON_VIDEO_FILE = Regex("(?i)\\.(?:srt|ass|ssa|vtt|sub|idx|lrc|torrent)(?=\\s*(?:$|[\\[（(【]))")
+
     @JvmStatic
+    fun canRelaxBareSeason(source: Vod?, targetSeason: Int?): Boolean {
+        if (source == null || targetSeason == null || targetSeason == 1) return false
+        return MediaMatcher.identity(source).season == null && SmartSourceSelector.implicitEpisodeSeason(source) == 1
+    }
+
+    @JvmStatic
+    fun matchesPreparedEpisode(
+        history: History?,
+        target: EpisodeTarget?,
+        season: Int?,
+        source: Vod?,
+        flag: Flag?,
+        episode: Episode?
+    ): Boolean {
+        if (history == null || source == null || flag == null || episode == null) return false
+        if (source.siteKey != history.siteKey || source.id != history.vodId) return false
+        val sourceSeason = SmartSourceSelector.implicitEpisodeSeason(source)
+        if (target != null && !historyMatchesTarget(history, target, season, sourceSeason)) return false
+        if (matchesEpisodeInFlag(history, source, flag, episode)) return true
+        if (target != null) {
+            val effectiveSeason = target.season ?: season
+            if (canRelaxBareSeason(source, effectiveSeason) && target.matches(episode, effectiveSeason)) return true
+        }
+        return false
+    }
+
+    @JvmStatic
+    @JvmOverloads
     fun selectSavedEpisode(
         source: Vod?,
         history: History?,
         movie: Boolean,
         target: EpisodeTarget?,
-        season: Int?
+        season: Int?,
+        excludedFlags: Set<String> = emptySet()
     ): SmartSourceSelector.FlagSelection? {
         if (source == null || history == null || source.flags.isEmpty()) return null
+        val activeFlags = if (excludedFlags.isEmpty()) {
+            source.flags
+        } else {
+            source.flags.filter { it.flag !in excludedFlags }
+        }
+        if (activeFlags.isEmpty()) return null
+
         val flagName = history.vodFlag.orEmpty()
         val sourceSeason = SmartSourceSelector.implicitEpisodeSeason(source)
+        val orderedFlags = orderFlagsForHistory(activeFlags, flagName)
 
         if (!movie && target != null) {
             if (!historyMatchesTarget(history, target, season, sourceSeason)) return null
-            var exactUrlFound = false
+
+            // 1. Exact saved URL on the saved source (preferring saved flag).
             if (history.episodeUrl.isNotEmpty()) {
-                val byUrl = SmartSourceSelector.selectExplicitEpisode(source, history.episodeUrl, flagName)
-                exactUrlFound = byUrl != null
-                if (byUrl != null && target.matches(byUrl.episode(), sourceSeason)) return byUrl
+                val byUrl = findSavedUrlSelection(orderedFlags, history.episodeUrl, history.vodRemarks, rejectPreview = true)
+                if (byUrl != null && !contradictsTargetNumber(byUrl.episode(), target, history)) {
+                    return byUrl
+                }
             }
+
+            // 2. Exact or trimmed case-insensitive saved label on the saved flag.
             if (history.vodRemarks.isNotEmpty() && flagName.isNotEmpty()) {
-                val byLabel = SmartSourceSelector.selectLibraryEpisode(source, history.episodeUrl, history.vodRemarks, flagName)
-                if (byLabel != null && (target.matches(byLabel.episode(), sourceSeason)
-                            || (!exactUrlFound && history.isEpisodeLabelGenerated && !byLabel.episode().label.isPreview))
-                ) {
-                    return byLabel
+                val savedFlag = activeFlags.firstOrNull { it.flag == flagName }
+                if (savedFlag != null) {
+                    val byLabel = findUniqueLabelInFlag(savedFlag, history.vodRemarks, rejectPreview = true)
+                    if (byLabel != null && !contradictsTargetNumber(byLabel.episode(), target, history)) {
+                        return byLabel
+                    }
+                }
+            }
+
+            // 3. When the saved flag was renamed, omitted, or failed playback, match unique saved label across active flags.
+            // Never transfer generated positional labels (e.g. "05") across unrelated flags.
+            val savedFlagPresent = flagName.isNotEmpty() && activeFlags.any { it.flag == flagName }
+            if (history.vodRemarks.isNotEmpty() && !history.isEpisodeLabelGenerated && (!savedFlagPresent || flagName.isEmpty())) {
+                for (flag in orderedFlags) {
+                    val byLabel = findUniqueLabelInFlag(flag, history.vodRemarks, rejectPreview = true)
+                    if (byLabel != null && !contradictsTargetNumber(byLabel.episode(), target, history)) {
+                        return byLabel
+                    }
+                }
+            }
+
+            // 4. Saved-flag-first matching with optional bare-season relaxation, variant/part target, and edition disambiguation.
+            val candidateSeasons = ArrayList<Int?>(2)
+            candidateSeasons.add(sourceSeason)
+            val fallbackSeason = target.season ?: season
+            if (canRelaxBareSeason(source, fallbackSeason)) {
+                candidateSeasons.add(fallbackSeason)
+            }
+            for (effectiveSeason in candidateSeasons) {
+                val historyTarget = if (!history.isEpisodeLabelGenerated && history.vodRemarks.isNotEmpty()) {
+                    EpisodeTarget.of(history.episode, effectiveSeason)
+                } else {
+                    null
+                }
+                for (flag in orderedFlags) {
+                    val matched = SmartSourceSelector.findEpisode(flag, target, effectiveSeason)
+                    if (matched != null && !matched.label.isPreview) {
+                        return SmartSourceSelector.FlagSelection(flag, matched, 500, flag.episodes.size)
+                    }
+                    if (historyTarget != null && !historyTarget.sameSelection(target)) {
+                        val byHistoryTarget = SmartSourceSelector.findEpisode(flag, historyTarget, effectiveSeason)
+                        if (byHistoryTarget != null && !byHistoryTarget.label.isPreview && !contradictsTargetNumber(byHistoryTarget, target, history)) {
+                            return SmartSourceSelector.FlagSelection(flag, byHistoryTarget, 450, flag.episodes.size)
+                        }
+                    }
+                    val disambiguated = disambiguateTargetInFlag(flag, target, effectiveSeason, history)
+                    if (disambiguated != null) {
+                        return SmartSourceSelector.FlagSelection(flag, disambiguated, 400, flag.episodes.size)
+                    }
                 }
             }
             return null
@@ -164,18 +251,26 @@ object LibraryResumePolicy {
         // Movie selection, or unhydrated non-TMDB resume where movie() defaulted to true before detail loaded.
         val hydratedMovie = isHydratedMovie(source)
         if (history.episodeUrl.isNotEmpty()) {
-            val byUrl = SmartSourceSelector.selectExplicitEpisode(source, history.episodeUrl, flagName)
-            if (byUrl != null && (!hydratedMovie || !byUrl.episode().label.isPreview)) return byUrl
+            val byUrl = findSavedUrlSelection(orderedFlags, history.episodeUrl, history.vodRemarks, rejectPreview = hydratedMovie)
+            if (byUrl != null) return byUrl
         }
         if (history.vodRemarks.isNotEmpty() && flagName.isNotEmpty()) {
-            val byLabel = SmartSourceSelector.selectLibraryEpisode(source, history.episodeUrl, history.vodRemarks, flagName)
-            if (byLabel != null && (!hydratedMovie || !byLabel.episode().label.isPreview)) return byLabel
+            val savedFlag = activeFlags.firstOrNull { it.flag == flagName }
+            if (savedFlag != null) {
+                val byLabel = findUniqueLabelInFlag(savedFlag, history.vodRemarks, rejectPreview = hydratedMovie)
+                if (byLabel != null) return byLabel
+            }
+        }
+        val savedFlagPresent = flagName.isNotEmpty() && activeFlags.any { it.flag == flagName }
+        if (history.vodRemarks.isNotEmpty() && !history.isEpisodeLabelGenerated && (!savedFlagPresent || flagName.isEmpty())) {
+            for (flag in orderedFlags) {
+                val byLabel = findUniqueLabelInFlag(flag, history.vodRemarks, rejectPreview = hydratedMovie)
+                if (byLabel != null) return byLabel
+            }
         }
         if (history.vodRemarks.isNotEmpty() && !history.isEpisodeLabelGenerated) {
             val fallbackTarget = EpisodeTarget.of(history.episode, resolveSeason(history) ?: sourceSeason)
-            val flags = ArrayList(source.flags)
-            flags.sortWith(Comparator.comparingInt { if (it.flag == flagName) 0 else 1 })
-            for (flag in flags) {
+            for (flag in orderedFlags) {
                 val episode = SmartSourceSelector.findEpisode(flag, fallbackTarget, sourceSeason)
                 if (episode != null && (!hydratedMovie || !episode.label.isPreview)) {
                     return SmartSourceSelector.FlagSelection(flag, episode, 0, flag.episodes.size)
@@ -184,6 +279,133 @@ object LibraryResumePolicy {
         }
         return null
     }
+
+    private fun orderFlagsForHistory(flags: List<Flag>, flagName: String): List<Flag> {
+        if (flags.size <= 1 || flagName.isEmpty()) return flags
+        val trimmedTarget = flagName.trim()
+        val normalizedTarget = normalizeFlagHint(trimmedTarget)
+        return flags.sortedWith(
+            compareBy<Flag> { flag ->
+                val candidate = flag.flag
+                val normalizedCandidate = normalizeFlagHint(candidate)
+                when {
+                    candidate == flagName -> 0
+                    candidate.trim().equals(trimmedTarget, ignoreCase = true) -> 1
+                    normalizedTarget.isNotEmpty() && normalizedCandidate.isNotEmpty() && normalizedCandidate == normalizedTarget -> 2
+                    normalizedTarget.isNotEmpty() && normalizedCandidate.isNotEmpty()
+                        && (normalizedCandidate.contains(normalizedTarget) || normalizedTarget.contains(normalizedCandidate)) -> 3
+                    else -> 4
+                }
+            }
+        )
+    }
+
+    private fun normalizeFlagHint(value: String): String =
+        value.trim().lowercase(Locale.ROOT).replace(Regex("[\\s#\\-_()（）\\[\\]【】0-9]+$"), "")
+
+    private fun findSavedUrlSelection(
+        orderedFlags: List<Flag>,
+        savedUrl: String,
+        savedName: String,
+        rejectPreview: Boolean
+    ): SmartSourceSelector.FlagSelection? {
+        for (flag in orderedFlags) {
+            var exact: SmartSourceSelector.FlagSelection? = null
+            var named: SmartSourceSelector.FlagSelection? = null
+            var differentNames = false
+            for (episode in flag.episodes) {
+                if (episode.url != savedUrl) continue
+                if (rejectPreview && episode.label.isPreview) continue
+                val candidate = SmartSourceSelector.FlagSelection(flag, episode, 1000, flag.episodes.size)
+                if (exact == null) {
+                    exact = candidate
+                } else if (!episode.name.trim().equals(exact.episode().name.trim(), ignoreCase = true)) {
+                    differentNames = true
+                }
+                if (savedName.isNotEmpty() && episode.name.trim().equals(savedName.trim(), ignoreCase = true) && named == null) {
+                    named = candidate
+                }
+            }
+            if (named != null) return named
+            if (exact != null && !differentNames) return exact
+        }
+        return null
+    }
+
+    private fun findUniqueLabelInFlag(
+        flag: Flag,
+        savedRemarks: String,
+        rejectPreview: Boolean
+    ): SmartSourceSelector.FlagSelection? {
+        val trimmed = savedRemarks.trim()
+        if (trimmed.isEmpty()) return null
+        // Try exact name first, then trimmed case-insensitive.
+        val exactMatches = flag.episodes.filter {
+            it.url.isNotEmpty() && (!rejectPreview || !it.label.isPreview) && it.name == savedRemarks
+        }
+        if (exactMatches.isNotEmpty()) {
+            val urls = exactMatches.map { it.url }.distinct()
+            if (urls.size == 1) return SmartSourceSelector.FlagSelection(flag, exactMatches[0], 700, flag.episodes.size)
+            return null
+        }
+        val ciMatches = flag.episodes.filter {
+            it.url.isNotEmpty() && (!rejectPreview || !it.label.isPreview) && it.name.trim().equals(trimmed, ignoreCase = true)
+        }
+        if (ciMatches.isNotEmpty()) {
+            val urls = ciMatches.map { it.url }.distinct()
+            if (urls.size == 1) return SmartSourceSelector.FlagSelection(flag, ciMatches[0], 650, flag.episodes.size)
+        }
+        return null
+    }
+
+    private fun contradictsTargetNumber(episode: Episode, target: EpisodeTarget, history: History): Boolean {
+        val targetNumber = target.number ?: return false
+        val epLabel = episode.label
+        if (episode.isGeneratedLabel || epLabel.isAmbiguous || epLabel.number() == null) return false
+        if (epLabel.number() == targetNumber) return false
+        val savedName = history.vodRemarks.trim()
+        return savedName.isEmpty() || !episode.name.trim().equals(savedName, ignoreCase = true)
+    }
+
+    private fun disambiguateTargetInFlag(
+        flag: Flag,
+        target: EpisodeTarget,
+        sourceSeason: Int?,
+        history: History
+    ): Episode? {
+        val matches = flag.episodes.filter {
+            it.url.isNotEmpty() && !it.label.isPreview && !NON_VIDEO_FILE.containsMatchIn(it.name) && target.matches(it, sourceSeason)
+        }
+        if (matches.isEmpty()) return null
+        if (matches.size == 1) return matches[0]
+        val savedName = history.vodRemarks.trim()
+        if (savedName.isNotEmpty()) {
+            val normalizedSaved = MediaMatcher.normalizedEpisodeName(savedName)
+            val byName = matches.filter { MediaMatcher.normalizedEpisodeName(it.name) == normalizedSaved }
+            if (byName.map { it.url }.distinct().size == 1) return byName[0]
+        }
+        val savedTags = editionTags(history.episode.label.edition())
+        if (savedTags.isNotEmpty()) {
+            var best: Episode? = null
+            var bestScore = Int.MIN_VALUE
+            for (candidate in matches) {
+                val candidateTags = editionTags(candidate.label.edition())
+                val overlap = candidateTags.intersect(savedTags).size
+                if (overlap == 0) continue
+                val extra = candidateTags.size - overlap
+                val score = overlap * 10 - extra
+                if (score > bestScore) {
+                    bestScore = score
+                    best = candidate
+                }
+            }
+            if (best != null) return best
+        }
+        return matches[0]
+    }
+
+    private fun editionTags(edition: String): Set<String> =
+        if (edition.isEmpty()) emptySet() else edition.split('|').filter { it.isNotEmpty() }.toSet()
 
     @JvmStatic
     fun resolveProgress(
