@@ -57,6 +57,7 @@ final class LibraryResourcesController {
     private Set<Integer> catalogSeasons = Set.of();
     private final Map<String, Vod> hydrated = new LinkedHashMap<>();
     private final Set<String> attempted = new HashSet<>();
+    private final Map<String, Set<String>> failedFlags = new LinkedHashMap<>();
     private final LibrarySelectionFailure failure = new LibrarySelectionFailure();
     private String title = "", year = "", previousSite = "", previousId = "", originalKey = "";
     private List<String> aliases = List.of();
@@ -92,11 +93,18 @@ final class LibraryResourcesController {
 
     void metadata(String title, List<String> aliases, String year, boolean movie, Integer season, History history, Vod original,
                   Set<Integer> catalogSeasons) {
+        metadata(title, aliases, year, movie, season, history, original, catalogSeasons, false);
+    }
+
+    void metadata(String title, List<String> aliases, String year, boolean movie, Integer season, History history, Vod original,
+                  Set<Integer> catalogSeasons, boolean preservePrevious) {
         // A player result can refine the season during the same automatic fallback chain.
         cancelRequest(); prepared = null;
         boolean differentWork = !this.title.equals(title) || !this.year.equals(year) || !this.aliases.equals(aliases)
                 || this.movie != movie;
+        boolean differentSeason = !java.util.Objects.equals(this.season, season);
         boolean differentCatalog = !this.catalogSeasons.equals(catalogSeasons);
+        if (differentWork || differentSeason) failedFlags.clear();
         this.title = title; this.aliases = List.copyOf(aliases); this.movie = movie; this.season = season;
         this.year = year;
         this.catalogSeasons = Set.copyOf(catalogSeasons);
@@ -106,9 +114,15 @@ final class LibraryResourcesController {
         previousSite = history == null ? "" : history.getSiteKey();
         previousId = history == null ? "" : history.getVodId();
         originalKey = original == null ? "" : LibraryIdentity.sourceKey(original);
-        sources.entrySet().removeIf(entry -> !entry.getKey().equals(originalKey)
-                && !LibraryResumePolicy.isPreviousSourceForSeason(entry.getValue(), this.history, this.season)
-                && !matchesCatalog(LibrarySourceMatcher.prepareSource(entry.getValue())));
+        sources.entrySet().removeIf(entry -> {
+            Vod value = entry.getValue();
+            boolean isPrevious = !previousSite.isEmpty() && !previousId.isEmpty()
+                    && value.getSiteKey().equals(previousSite) && value.getId().equals(previousId);
+            return !entry.getKey().equals(originalKey)
+                    && !(preservePrevious && isPrevious)
+                    && !LibraryResumePolicy.isPreviousSourceForSeason(value, this.history, this.season)
+                    && !matchesCatalog(LibrarySourceMatcher.prepareSource(value));
+        });
         if (differentWork) conflictingSeasonSites.clear();
         if (differentWork || differentCatalog) {
             sourceSeasons.values().removeIf(entry -> work.missingSourceSeason(LibrarySourceMatcher.prepareSource(entry.source()), catalogSeasons) == 0);
@@ -380,14 +394,36 @@ final class LibraryResourcesController {
     }
 
     void playbackFailed(Vod failed, int message) {
+        playbackFailed(failed, null, message, false);
+    }
+
+    void playbackFailed(Vod failed, Flag failedFlag, int message, boolean allowFlagRetry) {
         if (closed) return;
         failure.playbackFailed(message);
         // A later explicit retry should fetch fresh links, not replay the failed detail snapshot.
         prepared = null;
         if (failed == null) return;
         String key = LibraryIdentity.sourceKey(failed);
+        if (allowFlagRetry && failedFlag != null && !failedFlag.getFlag().isEmpty()) {
+            Set<String> excluded = failedFlags.computeIfAbsent(key, ignored -> new HashSet<>());
+            excluded.add(failedFlag.getFlag());
+            Vod detail = hydrated.get(key);
+            if (detail == null) detail = failed;
+            if (hasUntriedFlag(detail, excluded)) {
+                attempted.remove(key);
+                return;
+            }
+        }
         attempted.add(key);
         hydrated.remove(key);
+    }
+
+    private static boolean hasUntriedFlag(Vod source, Set<String> excluded) {
+        if (source == null) return false;
+        for (Flag flag : source.getFlags()) {
+            if (!excluded.contains(flag.getFlag()) && !flag.getEpisodes().isEmpty()) return true;
+        }
+        return false;
     }
 
     /** Original-list playback bypasses choose(), but is still a new explicit play action. */
@@ -430,38 +466,59 @@ final class LibraryResourcesController {
     }
 
     private void attempt(Vod candidate, boolean manual) {
-        attempted.add(LibraryIdentity.sourceKey(candidate));
+        String candidateKey = LibraryIdentity.sourceKey(candidate);
+        attempted.add(candidateKey);
         int ticket = ++generation;
-        Vod cached = hydrated.get(LibraryIdentity.sourceKey(candidate));
+        Vod cached = hydrated.get(candidateKey);
         LibrarySourceMatcher.PreparedWork requestWork = work;
         boolean requestMovie = movie;
         Integer requestSeason = season;
         EpisodeTarget requestTarget = target;
         History requestHistory = history;
+        Set<String> excludedFlags = Set.copyOf(failedFlags.getOrDefault(candidateKey, Set.of()));
         boolean previous = requestHistory != null && candidate.getSiteKey().equals(previousSite) && candidate.getId().equals(previousId);
-        boolean trusted = manual || candidate.getSiteKey().equals(previousSite) && candidate.getId().equals(previousId)
-                || LibraryIdentity.sourceKey(candidate).equals(originalKey);
-        long timeout = manual ? Constant.TIMEOUT_VOD : Math.max(1, Math.min(10_000, selectionDeadline - SystemClock.elapsedRealtime()));
+        boolean trusted = manual || previous || candidateKey.equals(originalKey);
+        long timeout;
+        if (manual) {
+            timeout = Constant.TIMEOUT_VOD;
+        } else if (previous && !preparing) {
+            timeout = Math.min(Constant.TIMEOUT_VOD, 20_000L);
+            long now = SystemClock.elapsedRealtime();
+            long minDeadline = now + timeout + 15_000L;
+            if (selectionDeadline < minDeadline) {
+                selectionDeadline = minDeadline;
+                App.removeCallbacks(selectionTimeout);
+                App.post(selectionTimeout, minDeadline - now);
+            }
+        } else {
+            timeout = Math.max(1, Math.min(10_000, selectionDeadline - SystemClock.elapsedRealtime()));
+        }
         // Freeze the selection context before leaving the main thread. Cancellation/generation
         // checks below reject results from an older season or a superseded remote action.
         ListenableFuture<Resolved> request = Task.submit(() -> {
             Vod selected = cached == null ? hydrate(candidate) : cached;
             boolean valid = trusted || requestWork.match(selected).automatic();
-            return new Resolved(selected, valid ? find(selected, requestMovie, requestTarget, previous, requestHistory, requestSeason) : null, valid);
+            return new Resolved(selected, valid ? find(selected, requestMovie, requestTarget, previous, requestHistory, requestSeason, excludedFlags) : null, valid);
         }, timeout, manual);
         pending = request;
         Futures.addCallback(request, Task.callback(resolved -> App.post(() -> {
             if (closed || !selecting || ticket != generation) return;
+            boolean preview = preparing;
             pending = null;
             Vod selected = resolved.source();
-            hydrated.put(LibraryIdentity.sourceKey(candidate), selected);
+            hydrated.put(candidateKey, selected);
+            if (cached == null && candidateKey.equals(originalKey)) {
+                sources.put(candidateKey, selected);
+                listener.onSourceDetail(selected);
+                if (closed || !selecting || ticket != generation) return;
+            }
             SmartSourceSelector.FlagSelection selection = resolved.selection();
             if (selection == null) {
+                if (failedFlags.containsKey(candidateKey)) hydrated.remove(candidateKey);
                 if (resolved.matchedWork() && !selected.getFlags().isEmpty()) failure.noMatchingFile();
                 if (manual) selectionFailed(selected, true);
                 else attemptNext();
             } else {
-                boolean preview = preparing;
                 finishSelection();
                 failure.selectionSucceeded();
                 prepared = new Prepared(selected, selection.flag(), selection.episode(), requestTarget);
@@ -496,22 +553,52 @@ final class LibraryResourcesController {
 
     static SmartSourceSelector.FlagSelection find(Vod source, boolean movie, EpisodeTarget target,
                                                   boolean previous, History history, Integer season) {
+        return find(source, movie, target, previous, history, season, Set.of());
+    }
+
+    static SmartSourceSelector.FlagSelection find(Vod source, boolean movie, EpisodeTarget target,
+                                                  boolean previous, History history, Integer season, Set<String> excludedFlags) {
+        Set<String> excluded = excludedFlags == null ? Set.of() : excludedFlags;
         String flagName = previous && history != null ? history.getVodFlag() : "";
         if (previous && history != null) {
-            SmartSourceSelector.FlagSelection resumed = LibraryResumePolicy.selectSavedEpisode(source, history, movie, target, season);
+            SmartSourceSelector.FlagSelection resumed = LibraryResumePolicy.selectSavedEpisode(source, history, movie, target, season, excluded);
             if (resumed != null) return resumed;
         }
+        List<Flag> flags = new ArrayList<>();
+        for (Flag flag : source.getFlags()) {
+            if (!excluded.contains(flag.getFlag())) flags.add(flag);
+        }
+        if (flags.isEmpty()) return null;
         if (movie || target == null) {
-            return SmartSourceSelector.selectMovie(source, previous && history != null ? history.getEpisodeUrl() : "", flagName);
+            Vod candidate = excluded.isEmpty() ? source : shallowWithFlags(source, flags);
+            return SmartSourceSelector.selectMovie(candidate, previous && history != null ? history.getEpisodeUrl() : "", flagName);
         }
         Integer sourceSeason = SmartSourceSelector.implicitEpisodeSeason(source);
-        List<Flag> flags = new ArrayList<>(source.getFlags());
         flags.sort(Comparator.comparingInt(flag -> flag.getFlag().equals(flagName) ? 0 : 1));
         for (Flag flag : flags) {
             Episode episode = SmartSourceSelector.findEpisode(flag, target, sourceSeason);
             if (episode != null) return new SmartSourceSelector.FlagSelection(flag, episode, 0, flag.getEpisodes().size());
         }
+        if (previous && history != null && LibraryResumePolicy.canRelaxBareSeason(source, target.getSeason())) {
+            Integer historySeason = LibraryResumePolicy.resolveSeason(history);
+            if (target.getSeason().equals(historySeason)) {
+                for (Flag flag : flags) {
+                    Episode episode = SmartSourceSelector.findEpisode(flag, target, target.getSeason());
+                    if (episode != null) return new SmartSourceSelector.FlagSelection(flag, episode, 0, flag.getEpisodes().size());
+                }
+            }
+        }
         return null;
+    }
+
+    private static Vod shallowWithFlags(Vod source, List<Flag> flags) {
+        Vod copy = new Vod();
+        copy.setId(source.getId());
+        copy.setName(source.getName());
+        copy.setTypeName(source.getTypeName());
+        copy.setSite(source.getSite());
+        copy.setFlags(flags);
+        return copy;
     }
 
     private void render() { listener.onResources(snapshot(), running, error); }
@@ -542,6 +629,7 @@ final class LibraryResourcesController {
         cancelRequest();
         failure.reset();
         attempted.clear();
+        failedFlags.clear();
     }
 
     private void cancelRequest() {
