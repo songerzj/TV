@@ -106,9 +106,21 @@ def is_local_peer(ip_str: str) -> bool:
 def is_portable_url(value: str) -> bool:
     if not isinstance(value, str) or not value or value != value.strip():
         return False
-    if "\\" in value:
+    if any(ord(ch) < 0x20 or 0x7F <= ord(ch) <= 0x9F for ch in value):
         return False
-    if any(ch.isspace() or ord(ch) < 0x20 or 0x7F <= ord(ch) <= 0x9F for ch in value):
+    scheme_sep = value.find("://")
+    if scheme_sep <= 0:
+        return False
+    authority_start = scheme_sep + 3
+    authority_end = len(value)
+    for sep in ("/", "?", "#"):
+        idx = value.find(sep, authority_start)
+        if idx != -1 and idx < authority_end:
+            authority_end = idx
+    raw_authority = value[authority_start:authority_end]
+    if not raw_authority or "@" in raw_authority or "\\" in raw_authority:
+        return False
+    if any(ch.isspace() for ch in raw_authority):
         return False
     try:
         parsed = urllib.parse.urlsplit(value)

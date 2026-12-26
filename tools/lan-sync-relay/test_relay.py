@@ -1856,20 +1856,29 @@ class RelayTests(unittest.TestCase):
                 t.join(timeout=2.0)
 
     def test_atomic_replace_retry_pruned_tombstone_next_seq_and_strict_portable_url(self):
-        # 1) Strict is_portable_url rejects NBSP, whitespace, backslash, C1 controls, and @ in authority.
+        # 1) Strict is_portable_url rejects NBSP/whitespace/backslash/@ in authority, leading/trailing Unicode space,
+        # and C0/DEL/C1 controls anywhere, while preserving Release 5/6 compatibility for spaces/backslashes in path/query.
         for bad in (
-            "https://example.com/poster\u00a0.jpg",
-            "https://example.com/my poster.jpg",
-            "https://example.com/poster\t.jpg",
-            "https://example.com/poster\u3000.jpg",
+            "https://example.com\u00a0/poster.jpg",
+            "https://my example.com/poster.jpg",
+            "https://example.com\u3000/poster.jpg",
             "https://example.com\\evil.com/poster.jpg",
-            "https://example.com/a\\b.jpg",
+            "https://example.com/poster.jpg\u00a0",
+            "\u00a0https://example.com/poster.jpg",
+            "https://example.com/poster\t.jpg",
             "https://example.com/poster\x7f.jpg",
             "https://example.com/poster\x85.jpg",
             "https://example.com/poster\x9b.jpg",
             "https://@example.com/poster.jpg",
         ):
             self.assertFalse(is_portable_url(bad), repr(bad))
+        for legacy_ok in (
+            "https://example.com/my poster.jpg",
+            "https://example.com/a\\b.jpg",
+            "https://example.com/pic.jpg?q=a b",
+            "https://example.com/poster\u00a01.jpg",
+        ):
+            self.assertTrue(is_portable_url(legacy_ok), repr(legacy_ok))
 
         # 2) _atomic_write_text retries transient PermissionError / Windows sharing errors and cleans up on failure.
         with tempfile.TemporaryDirectory() as tmp:
