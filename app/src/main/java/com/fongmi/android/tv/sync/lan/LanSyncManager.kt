@@ -16,6 +16,7 @@ import com.github.catvod.Proxy
 import java.io.File
 import java.io.IOException
 import java.util.Locale
+import java.util.concurrent.CopyOnWriteArraySet
 import java.util.concurrent.Executor
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
@@ -205,7 +206,8 @@ class LanSyncManager internal constructor(
     private val runResponderTask: (Runnable) -> Unit,
     private val policy: LanSyncSchedulePolicy,
     workerExecutor: Executor? = null,
-    scheduleDelayed: ((Long, Runnable) -> (() -> Unit))? = null
+    scheduleDelayed: ((Long, Runnable) -> (() -> Unit))? = null,
+    localExecutor: Executor? = null
 ) {
 
     data class SyncResult(
@@ -228,6 +230,11 @@ class LanSyncManager internal constructor(
     private val running = AtomicBoolean(false)
     private val pendingAutoSync = AtomicBoolean(false)
     private val cancelGeneration = AtomicLong(0L)
+    private val localObserveQueued = AtomicBoolean(false)
+    private val localReconcileQueued = AtomicBoolean(false)
+    private val localObserveTimestampMs = AtomicLong(0L)
+    private val localReconcileTimestampMs = AtomicLong(0L)
+    private val statusListeners = CopyOnWriteArraySet<Runnable>()
 
     private val runLock = Any()
     private val scheduleLock = Any()
@@ -244,6 +251,7 @@ class LanSyncManager internal constructor(
     private var activeWorkerThread: Thread? = null
     private var queuedOrActiveRuns: Int = 0
     private var activeRunGeneration: Long = -1L
+    private var consecutiveConflictRetries: Int = 0
     private var scheduleGeneration: Long = 0L
     private var scheduledAutoCancel: (() -> Unit)? = null
     private var responder: ResponderHandle? = null
@@ -257,6 +265,10 @@ class LanSyncManager internal constructor(
 
     private val worker: Executor = workerExecutor ?: Executors.newSingleThreadExecutor { task ->
         Thread(task, "LanSync-worker").apply { isDaemon = true }
+    }
+
+    private val localJournalExecutor: Executor = localExecutor ?: Executors.newSingleThreadExecutor { task ->
+        Thread(task, "LanSync-local").apply { isDaemon = true }
     }
 
     private val defaultScheduler: ScheduledExecutorService? = if (scheduleDelayed == null) {
@@ -333,12 +345,14 @@ class LanSyncManager internal constructor(
                 val backingJournal = journalStoreProvider()
                 val state = backingJournal.read()
                 val prevLatestSeq = state.latestSeq
-                val prevObservedSize = state.observed.size
+                val prevObserved = HashMap(state.observed)
                 val store = localStoreProvider { safeOptions().isValid() }
                 val before = store.snapshot()
                 // Observe unobserved local Room edits first so stale remote pushes cannot clobber them.
-                val localMutated = state.observeLocal(before.entries, selfNodeId, now)
-                val winners = state.applyRemoteWinning(request.entries, request.fromNodeId, now)
+                val localMutated = state.observeLocal(before.entries, selfNodeId, now, before.activeScopes)
+                val knownIds = state.changes.keys + before.entries.keys
+                val normalizedEntries = request.entries.map { LanSyncCoordinator.canonicalizeEntry(it, knownIds) }
+                val winners = state.applyRemoteWinning(normalizedEntries, request.fromNodeId, now)
                 if (winners.isNotEmpty()) {
                     val applied = store.apply(winners, before)
                     state.acknowledge(applied.after.entries, applied.settled)
@@ -347,7 +361,7 @@ class LanSyncManager internal constructor(
                         activeSession?.recordInboundRoomRowFingerprintLocked(id, applied.after.fingerprints[id])
                     }
                 }
-                if (localMutated > 0 || state.observed.size != prevObservedSize || winners.isNotEmpty()) {
+                if (localMutated > 0 || state.observed != prevObserved || winners.isNotEmpty()) {
                     backingJournal.write(state)
                     val firstNewSeq = if (state.latestSeq > prevLatestSeq) prevLatestSeq + 1L else null
                     recordExternalJournalMutationLocked(firstNewSeq)
@@ -376,10 +390,28 @@ class LanSyncManager internal constructor(
 
     fun isRunning(): Boolean = running.get()
 
+    fun addStatusListener(listener: Runnable) {
+        statusListeners.add(listener)
+    }
+
+    fun removeStatusListener(listener: Runnable) {
+        statusListeners.remove(listener)
+    }
+
+    private fun notifyStatusChanged() {
+        if (statusListeners.isEmpty()) return
+        postMain(Runnable {
+            for (listener in statusListeners) {
+                listener.run()
+            }
+        })
+    }
+
     fun cancel() {
         pendingAutoSync.set(false)
         cancelScheduledAutoSync()
         synchronized(runLock) {
+            consecutiveConflictRetries = 0
             cancelGeneration.incrementAndGet()
             activeWorkerThread?.interrupt()
         }
@@ -406,12 +438,17 @@ class LanSyncManager internal constructor(
             cancelScheduledAutoSync()
             return
         }
-        // Flush one final push immediately (canceling any pending debounce timer).
-        scheduleAutoSync(0L)
+        // Flush one final push immediately; if offline/backoff/busy prevented immediate dispatch,
+        // stamp local Room edits/deletions into the journal right away at edit time.
+        if (!scheduleAutoSync(0L)) {
+            recordLocalChangesAsync()
+        }
     }
 
     fun onVodConfigLoaded() {
         if (!safeOptions().isValid()) return
+        // Reconcile any previously synced entries for the newly added VOD subscription immediately (even offline).
+        reconcileLocalAsync()
         scheduleAutoSync(0L)
     }
 
@@ -426,6 +463,7 @@ class LanSyncManager internal constructor(
 
     fun onPlaybackSaved(exit: Boolean) {
         if (!safeOptions().isValid()) return
+        recordLocalChangesAsync()
         val delay = if (exit) policy.exitDebounceMs() else policy.saveDebounceMs()
         scheduleAutoSync(delay)
     }
@@ -435,11 +473,15 @@ class LanSyncManager internal constructor(
         val now = clock()
         val delay = policy.playbackTickDelayMs(now) ?: return
         policy.markPlaybackTickScheduled(now)
-        scheduleAutoSync(delay)
+        val dispatched = scheduleAutoSync(delay)
+        if (delay > 0L || !dispatched) {
+            recordLocalChangesAsync()
+        }
     }
 
     fun onHistoryDeleted() {
         if (!safeOptions().isValid()) return
+        recordLocalChangesAsync()
         scheduleAutoSync(policy.deleteDebounceMs())
     }
 
@@ -451,6 +493,7 @@ class LanSyncManager internal constructor(
             lastScanAtMs = Long.MIN_VALUE
         }
         updateResponderAsync()
+        notifyStatusChanged()
     }
 
     fun syncNow(callback: (SyncResult) -> Unit) {
@@ -489,6 +532,7 @@ class LanSyncManager internal constructor(
             deliver(callback, errorResult(CODE_SYNC_BUSY))
             return
         }
+        notifyStatusChanged()
         submitSync(manual = true, generation = generation, callback = callback)
     }
 
@@ -511,7 +555,60 @@ class LanSyncManager internal constructor(
         }
     }
 
-    private fun scheduleAutoSync(delayMs: Long) {
+    private fun recordLocalChangesAsync() {
+        if (!safeOptions().isValid()) return
+        val selfNodeId = safeNodeId()
+        if (selfNodeId.isEmpty()) return
+        localObserveTimestampMs.set(clock())
+        if (!localObserveQueued.compareAndSet(false, true)) return
+        try {
+            localJournalExecutor.execute {
+                localObserveQueued.set(false)
+                if (!safeOptions().isValid()) return@execute
+                val capturedNow = localObserveTimestampMs.get()
+                try {
+                    synchronized(journalLock) {
+                        if (!safeOptions().isValid()) return@synchronized
+                        observeLocalIntoJournalLocked(selfNodeId, capturedNow)
+                    }
+                } catch (_: Exception) {
+                    // Best-effort local journaling; never crash caller or poison sync error status.
+                }
+            }
+        } catch (_: RuntimeException) {
+            localObserveQueued.set(false)
+        }
+    }
+
+    private fun reconcileLocalAsync() {
+        if (!safeOptions().isValid()) return
+        val selfNodeId = safeNodeId()
+        if (selfNodeId.isEmpty()) return
+        localReconcileTimestampMs.set(clock())
+        if (!localReconcileQueued.compareAndSet(false, true)) return
+        try {
+            localJournalExecutor.execute {
+                localReconcileQueued.set(false)
+                if (!safeOptions().isValid()) return@execute
+                val capturedNow = localReconcileTimestampMs.get()
+                val refreshed = try {
+                    synchronized(journalLock) {
+                        if (!safeOptions().isValid()) false
+                        else reconcileLocalLocked(selfNodeId, capturedNow)
+                    }
+                } catch (_: Exception) {
+                    false
+                }
+                if (refreshed) {
+                    postMain(Runnable { onHistoryRefreshed() })
+                }
+            }
+        } catch (_: RuntimeException) {
+            localReconcileQueued.set(false)
+        }
+    }
+
+    private fun scheduleAutoSync(delayMs: Long): Boolean {
         var dispatchImmediately = false
         synchronized(scheduleLock) {
             val myGeneration = ++scheduleGeneration
@@ -538,8 +635,10 @@ class LanSyncManager internal constructor(
                 )
             }
         }
-        if (dispatchImmediately) {
+        return if (dispatchImmediately) {
             dispatchAutoSync()
+        } else {
+            false
         }
     }
 
@@ -551,12 +650,12 @@ class LanSyncManager internal constructor(
         }
     }
 
-    private fun dispatchAutoSync() {
+    private fun dispatchAutoSync(): Boolean {
         val options = safeOptions()
-        if (!options.isValid()) return
+        if (!options.isValid()) return false
         val now = clock()
-        if (!policy.canAutoSync(now)) return
-        if (!canAutoSyncOnCurrentNetwork(options)) return
+        if (!policy.canAutoSync(now)) return false
+        if (!canAutoSyncOnCurrentNetwork(options)) return false
         val generation: Long? = synchronized(runLock) {
             val currentGen = cancelGeneration.get()
             if (queuedOrActiveRuns > 0 && activeRunGeneration == currentGen) {
@@ -569,8 +668,10 @@ class LanSyncManager internal constructor(
                 currentGen
             }
         }
-        if (generation == null) return
+        if (generation == null) return false
+        notifyStatusChanged()
         submitSync(manual = false, generation = generation, callback = null)
+        return true
     }
 
     private fun submitSync(
@@ -592,6 +693,7 @@ class LanSyncManager internal constructor(
                     running.set(false)
                 }
             }
+            notifyStatusChanged()
             throw e
         }
     }
@@ -603,6 +705,8 @@ class LanSyncManager internal constructor(
     ) {
         var result: SyncResult? = null
         var notifyHistory = false
+        var shouldReconcileLocal = false
+        var conflictRetryNeeded = false
         try {
             // Clear any leftover interrupt state before publishing activeWorkerThread under runLock.
             Thread.interrupted()
@@ -623,6 +727,15 @@ class LanSyncManager internal constructor(
                         val finishedAt = clock()
                         recordSuccess(outcome, finishedAt)
                         policy.recordSuccess()
+                        if (outcome.conflictSkipped > 0) {
+                            shouldReconcileLocal = true
+                            if (consecutiveConflictRetries < MAX_CONFLICT_RETRIES) {
+                                consecutiveConflictRetries += 1
+                                conflictRetryNeeded = true
+                            }
+                        } else {
+                            consecutiveConflictRetries = 0
+                        }
                         false
                     }
                 }
@@ -703,8 +816,15 @@ class LanSyncManager internal constructor(
         if (notifyHistory) {
             postMain(Runnable { onHistoryRefreshed() })
         }
+        notifyStatusChanged()
         if (callback != null && result != null) {
             deliver(callback, result)
+        }
+        if (shouldReconcileLocal && generation == cancelGeneration.get()) {
+            reconcileLocalAsync()
+        }
+        if (conflictRetryNeeded && generation == cancelGeneration.get()) {
+            pendingAutoSync.set(true)
         }
         if (generation == cancelGeneration.get() && pendingAutoSync.compareAndSet(true, false)) {
             dispatchAutoSync()
@@ -859,8 +979,9 @@ class LanSyncManager internal constructor(
             )
         }
 
-        // Phase 1: Relay attempt (bypassed during automatic cooldown window so P2P fallback is immediate).
-        val shouldTryRelay = manual || !policy.isRelayInCooldown(startNow)
+        // Phase 1: Relay attempt (bypassed during automatic cooldown window only when P2P fallback is available).
+        val canUseP2pFallback = options.allowP2pFallback && allowLanAccess
+        val shouldTryRelay = manual || !canUseP2pFallback || !policy.isRelayInCooldown(startNow)
         if (shouldTryRelay) {
             if (allowLanAccess &&
                 configuredRelay.isEmpty() &&
@@ -901,7 +1022,7 @@ class LanSyncManager internal constructor(
         }
 
         // Phase 2: P2P fallback when enabled and allowed on current network.
-        if (!options.allowP2pFallback || !allowLanAccess) {
+        if (!canUseP2pFallback) {
             observeLocalOnce(lockedStore, mergingJournal, selfNodeId, clock())
             throw LanSyncCoordinator.Failure(LanSyncCoordinator.CODE_NO_REACHABLE_TARGET)
         }
@@ -925,9 +1046,10 @@ class LanSyncManager internal constructor(
         return try {
             tryPeers(peerUrls)
         } catch (e: LanSyncCoordinator.Failure) {
-            if (e.code != LanSyncCoordinator.CODE_NO_REACHABLE_TARGET || !manual || scannedThisPass) {
+            if (e.code != LanSyncCoordinator.CODE_NO_REACHABLE_TARGET || scannedThisPass) {
                 throw e
             }
+            evictDiscoveredBaseUrls(peerUrls)
             scanAndUpdateCache()
             val refreshedRelays = cachedMatchingRelays(expectedGroupHash, selfNodeId, clock())
             val refreshedRelayHit = tryRelays(refreshedRelays)
@@ -949,9 +1071,9 @@ class LanSyncManager internal constructor(
         try {
             val state = journal.read()
             val before = store.snapshot()
-            val prevObservedSize = state.observed.size
-            val mutated = state.observeLocal(before.entries, selfNodeId, now)
-            if (mutated > 0 || state.observed.size != prevObservedSize) {
+            val prevObserved = HashMap(state.observed)
+            val mutated = state.observeLocal(before.entries, selfNodeId, now, before.activeScopes)
+            if (mutated > 0 || state.observed != prevObserved) {
                 journal.write(state)
             }
         } catch (e: LanSyncCoordinator.Failure) {
@@ -1079,6 +1201,19 @@ class LanSyncManager internal constructor(
         }
     }
 
+    private fun evictDiscoveredBaseUrls(baseUrls: Collection<String>) {
+        if (baseUrls.isEmpty()) return
+        val targets = baseUrls.toHashSet()
+        synchronized(discoveryLock) {
+            val iterator = discoveredCache.entries.iterator()
+            while (iterator.hasNext()) {
+                if (iterator.next().value.baseUrl in targets) {
+                    iterator.remove()
+                }
+            }
+        }
+    }
+
     private fun isEmptyRelayScanInCooldown(nowMs: Long): Boolean = synchronized(discoveryLock) {
         lastScanAtMs != Long.MIN_VALUE &&
             nowMs >= lastScanAtMs &&
@@ -1134,16 +1269,45 @@ class LanSyncManager internal constructor(
         val backingJournal = journalStoreProvider()
         val state = backingJournal.read()
         val prevLatestSeq = state.latestSeq
-        val prevObservedSize = state.observed.size
+        val prevObserved = HashMap(state.observed)
         val store = localStoreProvider { true }
         val before = store.snapshot()
-        val mutated = state.observeLocal(before.entries, selfNodeId, now)
-        if (mutated > 0 || state.observed.size != prevObservedSize) {
+        val mutated = state.observeLocal(before.entries, selfNodeId, now, before.activeScopes)
+        if (mutated > 0 || state.observed != prevObserved) {
             backingJournal.write(state)
             val firstNewSeq = if (state.latestSeq > prevLatestSeq) prevLatestSeq + 1L else null
             recordExternalJournalMutationLocked(firstNewSeq)
         }
         return state
+    }
+
+    // Must be called while holding journalLock.
+    private fun reconcileLocalLocked(selfNodeId: String, now: Long): Boolean {
+        val backingJournal = journalStoreProvider()
+        val state = backingJournal.read()
+        val prevLatestSeq = state.latestSeq
+        val prevObserved = HashMap(state.observed)
+        val store = localStoreProvider { safeOptions().isValid() }
+        val before = store.snapshot()
+        val mutated = state.observeLocal(before.entries, selfNodeId, now, before.activeScopes)
+        val pending = state.pendingLocalApply(before)
+        var refreshed = false
+        var appliedSettled = false
+        if (pending.isNotEmpty()) {
+            val applied = store.apply(pending, before)
+            state.acknowledge(applied.after.entries, applied.settled)
+            appliedSettled = applied.settled.isNotEmpty()
+            refreshed = applied.updated + applied.deleted > 0
+            for (id in applied.settled) {
+                activeSession?.recordInboundRoomRowFingerprintLocked(id, applied.after.fingerprints[id])
+            }
+        }
+        if (mutated > 0 || appliedSettled || state.observed != prevObserved) {
+            backingJournal.write(state)
+            val firstNewSeq = if (state.latestSeq > prevLatestSeq) prevLatestSeq + 1L else null
+            recordExternalJournalMutationLocked(firstNewSeq)
+        }
+        return refreshed
     }
 
     // Must be called while holding journalLock.
@@ -1200,11 +1364,12 @@ class LanSyncManager internal constructor(
     private inner class MergingJournalStore(
         private val backing: LanSyncJournal.Store,
         private val selfNodeId: String
-    ) : LanSyncJournal.Store {
+    ) : LanSyncJournal.TransactionalStore {
         private var baseVersion: Long = -1L
         private var baseEpoch: String = ""
         private var baseChanges: Map<String, LanSyncJournal.StoredChange> = emptyMap()
         private var baseObserved: MutableMap<String, String> = HashMap()
+        private var basePendingApply: MutableSet<String> = HashSet()
         private var observedAtLastSnapshot: Map<String, String> = emptyMap()
         private var changesAtLastSnapshot: Map<String, LanSyncJournal.StoredChange> = emptyMap()
         private val inboundAppliedRoomRowFp = HashMap<String, String?>()
@@ -1212,6 +1377,10 @@ class LanSyncManager internal constructor(
 
         @Volatile
         private var currentTargetNodeId: String = ""
+
+        override fun <T> runAtomic(block: () -> T): T = synchronized(journalLock) {
+            block()
+        }
 
         fun setCurrentTargetNodeId(nodeId: String) {
             currentTargetNodeId = nodeId
@@ -1252,8 +1421,15 @@ class LanSyncManager internal constructor(
             val disk = backing.read()
             val filtered = ArrayList<LanHistoryEntry>(winners.size)
             for (entry in winners) {
-                val diskChange = disk.changes[entry.id()]
-                if (diskChange == null || LanHistoryEntry.compare(entry, diskChange.entry) > 0) {
+                val id = entry.id()
+                val diskChange = disk.changes[id]
+                val cmp = if (diskChange == null) 1 else LanHistoryEntry.compare(entry, diskChange.entry)
+                val needsLocalApply = cmp == 0 && (
+                    id in disk.pendingApply ||
+                        (!entry.deleted && !before.entries.containsKey(id)) ||
+                        (entry.deleted && before.entries.containsKey(id))
+                    )
+                if (cmp > 0 || needsLocalApply) {
                     filtered.add(entry)
                 }
             }
@@ -1273,7 +1449,7 @@ class LanSyncManager internal constructor(
                     }
                 }
             }
-            val effectiveBefore = LanSyncCoordinator.Snapshot(before.entries, effectiveFingerprints)
+            val effectiveBefore = LanSyncCoordinator.Snapshot(before.entries, effectiveFingerprints, before.activeScopes)
             val applied = delegate.apply(filtered, effectiveBefore)
 
             // Atomically commit applied winners + observed entries before releasing journalLock so
@@ -1291,6 +1467,7 @@ class LanSyncManager internal constructor(
                     } else {
                         baseObserved[id] = settledFp
                     }
+                    basePendingApply.remove(id)
                     inboundAppliedRoomRowFp.remove(id)
                 }
             }
@@ -1303,6 +1480,7 @@ class LanSyncManager internal constructor(
             baseEpoch = state.epoch
             baseChanges = HashMap(state.changes)
             baseObserved = HashMap(state.observed)
+            basePendingApply = HashSet(state.pendingApply)
             observedAtLastSnapshot = HashMap(state.observed)
             changesAtLastSnapshot = HashMap(state.changes)
             inboundAppliedRoomRowFp.clear()
@@ -1319,6 +1497,7 @@ class LanSyncManager internal constructor(
                 baseEpoch = state.epoch
                 baseChanges = HashMap(state.changes)
                 baseObserved = HashMap(state.observed)
+                basePendingApply = HashSet(state.pendingApply)
                 return
             }
 
@@ -1369,6 +1548,26 @@ class LanSyncManager internal constructor(
                 }
             }
 
+            val mergedPendingApply = LinkedHashSet(disk.pendingApply)
+            val allPendingIds = HashSet<String>(basePendingApply.size + state.pendingApply.size + outChangeWonIds.size)
+            allPendingIds.addAll(basePendingApply)
+            allPendingIds.addAll(state.pendingApply)
+            allPendingIds.addAll(outChangeWonIds)
+            for (id in allPendingIds) {
+                if (id in droppedIds || !mergedChanges.containsKey(id)) {
+                    mergedPendingApply.remove(id)
+                    continue
+                }
+                val inBase = id in basePendingApply
+                val inDisk = id in disk.pendingApply
+                val inOut = id in state.pendingApply
+                val shouldApplyOut = (id in outChangeWonIds) ||
+                    (inDisk == inBase && disk.changes[id] == baseChanges[id] && inOut != inBase)
+                if (shouldApplyOut) {
+                    if (inOut) mergedPendingApply.add(id) else mergedPendingApply.remove(id)
+                }
+            }
+
             val mergedPeers = LinkedHashMap(state.peers)
             clampPeersForConcurrentInbound(mergedPeers)
 
@@ -1379,7 +1578,8 @@ class LanSyncManager internal constructor(
                 clock = mergedClock,
                 changes = mergedChanges,
                 observed = mergedObserved,
-                peers = mergedPeers
+                peers = mergedPeers,
+                pendingApply = mergedPendingApply
             )
             backing.write(merged)
 
@@ -1393,12 +1593,15 @@ class LanSyncManager internal constructor(
             state.observed.putAll(merged.observed)
             state.peers.clear()
             state.peers.putAll(merged.peers)
+            state.pendingApply.clear()
+            state.pendingApply.addAll(merged.pendingApply)
 
             journalVersion += 1L
             baseVersion = journalVersion
             baseEpoch = merged.epoch
             baseChanges = HashMap(merged.changes)
             baseObserved = HashMap(merged.observed)
+            basePendingApply = HashSet(merged.pendingApply)
         }
 
         private fun isRedundantLocalReobservation(
@@ -1515,6 +1718,7 @@ class LanSyncManager internal constructor(
         private const val DISCOVERY_CACHE_TTL_MS = 300_000L
         private const val EMPTY_RELAY_RESCAN_COOLDOWN_MS = LanSyncSchedulePolicy.RELAY_COOLDOWN_MS
         private const val MAX_NAME_LENGTH = 256
+        private const val MAX_CONFLICT_RETRIES = 2
 
         private val mainHandler: Handler? by lazy {
             val looper = try {
@@ -1594,6 +1798,17 @@ class LanSyncManager internal constructor(
             policy = LanSyncSchedulePolicy()
         )
 
+        internal fun isLanTransport(
+            hasWifi: Boolean,
+            hasEthernet: Boolean,
+            hasCellular: Boolean,
+            hasVpn: Boolean
+        ): Boolean {
+            if (hasWifi || hasEthernet) return true
+            if (hasCellular || hasVpn) return false
+            return false
+        }
+
         private fun defaultIsLanConnected(): Boolean {
             val app = App.get() ?: return false
             val cm = app.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return true
@@ -1607,11 +1822,12 @@ class LanSyncManager internal constructor(
             } catch (_: SecurityException) {
                 return true
             } ?: return false
-            val hasLan = caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
-                caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
-            if (hasLan) return true
-            if (caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) return false
-            return true
+            return isLanTransport(
+                hasWifi = caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI),
+                hasEthernet = caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET),
+                hasCellular = caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR),
+                hasVpn = caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+            )
         }
 
         private fun defaultIsNetworkConnected(): Boolean {

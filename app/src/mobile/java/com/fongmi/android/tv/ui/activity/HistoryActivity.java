@@ -92,6 +92,7 @@ public class HistoryActivity extends BaseActivity implements HistoryAdapter.OnCl
 
     @Override
     public void onItemClick(History item) {
+        if (item == null || item.getSiteKey().isEmpty() || item.getVodId().isEmpty()) return;
         VideoActivity.start(this, item.getSiteKey(), item.getVodId(), item.getVodName(), item.getVodPic());
     }
 

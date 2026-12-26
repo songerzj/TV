@@ -837,11 +837,17 @@ public class LiveActivity extends TvPlaybackActivity implements GroupAdapter.OnC
     }
 
     private void setR1Callback() {
-        if (mBinding.control.jetstream.isPlayerEngineMenuOpen()) {
+        if (isScrubbing() || mBinding.control.jetstream.isPlayerEngineMenuOpen()) {
             App.removeCallbacks(mR1);
             return;
         }
         App.post(mR1, Constant.INTERVAL_HIDE);
+    }
+
+    @Override
+    protected void onScrubbingChanged(boolean scrubbing) {
+        if (scrubbing) App.removeCallbacks(mR1);
+        else if (isJetStreamControlVisible()) setR1Callback();
     }
 
     private void setR3Callback() {
@@ -986,6 +992,8 @@ public class LiveActivity extends TvPlaybackActivity implements GroupAdapter.OnC
         if (mSpecs != null) mSpecs.dismiss();
         player().clear();
         player().stop();
+        player().clearMediaItems();
+        syncSeekView();
     }
 
     @Override
@@ -1046,6 +1054,7 @@ public class LiveActivity extends TvPlaybackActivity implements GroupAdapter.OnC
     @Override
     public void resetPlaybackForError(String msg) {
         PlaybackReset.afterError(player());
+        syncSeekView();
         showError(msg);
     }
 
@@ -1153,6 +1162,8 @@ public class LiveActivity extends TvPlaybackActivity implements GroupAdapter.OnC
         player().reset();
         player().clear();
         player().stop();
+        player().clearMediaItems();
+        syncSeekView();
         resetAdapter();
         hideControl();
         mLive.reset();

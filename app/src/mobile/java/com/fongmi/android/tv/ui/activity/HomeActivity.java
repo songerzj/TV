@@ -252,7 +252,7 @@ public class HomeActivity extends BaseActivity implements NavigationBarView.OnIt
         AppDatabase.backup();
         OkHttp.get().clear();
         Source.get().exit();
-        Server.get().stop();
+        if (!isChangingConfigurations()) Server.get().stop();
         super.onDestroy();
     }
 }

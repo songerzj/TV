@@ -15,8 +15,11 @@ import com.fongmi.android.tv.bean.Vod;
 import com.fongmi.android.tv.player.skip.CommunitySkipRuntime;
 import com.fongmi.android.tv.setting.Setting;
 import com.fongmi.android.tv.setting.SourceSelectionSetting;
+import com.fongmi.android.tv.source.EpisodeLabel;
 import com.fongmi.android.tv.source.EpisodeNavigator;
 import com.fongmi.android.tv.source.EpisodeTarget;
+import com.fongmi.android.tv.source.MediaIdentity;
+import com.fongmi.android.tv.source.MediaMatcher;
 import com.fongmi.android.tv.source.SmartSourceSelector;
 import com.fongmi.android.tv.source.SourceReliabilityStore;
 import com.fongmi.android.tv.source.SourceSelectionMode;
@@ -26,6 +29,7 @@ import com.fongmi.android.tv.utils.ResUtil;
 import java.util.Collections;
 import java.util.List;
 import java.util.Objects;
+import java.util.function.Supplier;
 
 public class VodPlaybackController {
 
@@ -35,6 +39,10 @@ public class VodPlaybackController {
     private final VodPlaybackState state;
     private final VodPlaybackHost host;
     private History lastHistory;
+    private History fallbackHistory;
+    private Integer fallbackSourceSeason;
+    private Vod fallbackMedia;
+    private final Supplier<SourceSelectionMode> modeSupplier;
     private final SourceReliabilityStore reliability;
     private final NextEpisodePreloader preloader;
     private final CommunitySkipRuntime communitySkip = new CommunitySkipRuntime();
@@ -44,21 +52,34 @@ public class VodPlaybackController {
     private long repeatOpeningMs = C.TIME_UNSET;
 
     public VodPlaybackController(VodPlaybackHost host, VodPlaybackState state) {
-        this.historyPolicy = new VodHistoryPolicy();
+        this(host, state, new VodHistoryPolicy(), SourceSelectionSetting::getMode, new SourceReliabilityStore());
+    }
+
+    VodPlaybackController(VodPlaybackHost host, VodPlaybackState state, VodHistoryPolicy historyPolicy,
+                          Supplier<SourceSelectionMode> modeSupplier, SourceReliabilityStore reliability) {
+        this.historyPolicy = historyPolicy;
         this.endingPolicy = new VodEndingPolicy();
         this.state = state;
         this.host = host;
+        this.modeSupplier = modeSupplier;
         this.fallbackPolicy = new VodFallbackPolicy(this, state, host);
-        this.reliability = new SourceReliabilityStore();
+        this.reliability = reliability;
         this.preloader = new NextEpisodePreloader(host);
     }
 
     public void reset() {
         requestedEpisodeMissing = false;
+        clearFallbackResume();
         stopCommunitySkip();
         clearPreload();
         endingPolicy.reset();
         state.reset();
+    }
+
+    private void clearFallbackResume() {
+        fallbackHistory = null;
+        fallbackSourceSeason = null;
+        fallbackMedia = null;
     }
 
     public void checkId() {
@@ -72,7 +93,7 @@ public class VodPlaybackController {
             List<Vod> candidates = host.getSourceCandidates();
             if (!candidates.isEmpty()) {
                 state.setSources(candidates);
-                state.setAutoFallback(SourceSelectionSetting.getMode() == SourceSelectionMode.SMART);
+                state.setAutoFallback(modeSupplier.get() == SourceSelectionMode.SMART);
             }
             requestDetail();
         }
@@ -136,7 +157,7 @@ public class VodPlaybackController {
 
     private void applyPlayerResult(Result result, VodPlayRequest request) {
         Vod media = state.getMedia();
-        if (media != null && SourceSelectionSetting.getMode() == SourceSelectionMode.SMART) reliability.recordSuccess(media);
+        if (media != null && modeSupplier.get() == SourceSelectionMode.SMART) reliability.recordSuccess(media);
         state.setQuality(result);
         state.setPlayingRequest(request);
         state.setUseParse(result.isUseParse());
@@ -206,23 +227,43 @@ public class VodPlaybackController {
     public void selectEpisode(Episode item) {
         if (!state.hasFlags() || item == null) return;
         replayRequest = null;
+        clearFallbackResume();
         boolean explicit = !host.getVodPlayId().isEmpty();
         if (explicit) host.clearVodPlayId();
         requestedEpisodeMissing = false;
-        state.setEpisodeTarget(EpisodeTarget.of(item, state.getMediaSeason()));
+        Integer sourceSeason = state.getMediaSeason();
+        state.setEpisodeTarget(EpisodeTarget.of(item, sourceSeason));
         Flag selected = state.getFlag();
         for (Flag flag : state.getFlags()) flag.toggle(flag == selected, item);
         History history = state.getHistory();
-        boolean episodeChanged = history != null
-                && !(explicit ? item.getUrl().equals(history.getEpisodeUrl()) : item.matchesName(history.getEpisode()));
-        if (episodeChanged) {
-            history.setMediaEpisode(null);
-            history.setMediaSeason(null);
+        boolean sameEpisode = history != null && VodHistoryPolicy.matchesEpisode(history, item, explicit, sourceSeason);
+        if (history != null && !sameEpisode) {
+            updateMediaCoordinatesOnEpisodeChange(history, item);
         }
-        historyPolicy.updateEpisode(history, state.getFlag(), item, explicit);
+        historyPolicy.updateEpisode(history, state.getFlag(), item, explicit, sourceSeason);
         host.renderEpisodeSelection(item);
         if (host.isFullscreenForPlayback()) host.showEpisodeReady(item);
         refresh(false);
+    }
+
+    private static void updateMediaCoordinatesOnEpisodeChange(History history, Episode item) {
+        history.setMediaEpisode(null);
+        Integer currentSeason = history.getMediaSeason();
+        if (currentSeason == null) return;
+        EpisodeLabel label = item.getLabel();
+        if (item.isGeneratedLabel() || label.isPreview() || label.isAmbiguous()) {
+            history.setMediaSeason(null);
+            return;
+        }
+        if (label.isSpecial()) {
+            if (!Integer.valueOf(0).equals(currentSeason) || !Integer.valueOf(0).equals(label.season())) {
+                history.setMediaSeason(null);
+            }
+            return;
+        }
+        if (label.season() != null && !label.season().equals(currentSeason)) {
+            history.setMediaSeason(label.isApiSafe() && !label.isVariety() ? label.season() : null);
+        }
     }
 
     public void selectQuality(Result result) {
@@ -263,7 +304,24 @@ public class VodPlaybackController {
 
     private void switchSource(Vod item, boolean autoFallback) {
         clearPreload();
-        if (SourceSelectionSetting.getMode() == SourceSelectionMode.SMART && state.hasEpisode()
+        History current = currentHistory();
+        boolean currentHasEpisode = current != null && !current.getVodRemarks().isEmpty();
+        if (currentHasEpisode && !host.isTimeshiftPlayback() && !host.isPlayerEmpty()
+                && (state.getPlayingRequest() != null || state.getPendingRequest() != null)) {
+            long position = host.getPlayerPosition();
+            if (position > 0) current.setPosition(position);
+        }
+        if (currentHasEpisode && current.getPosition() > 0) {
+            fallbackHistory = current.copy();
+            fallbackSourceSeason = state.getMediaSeason();
+            fallbackMedia = state.getMedia();
+        } else if (!autoFallback) {
+            clearFallbackResume();
+        }
+        if (!autoFallback && state.getMedia() != null && item != null && !isSameWork(state.getMedia(), item)) {
+            clearFallbackResume();
+        }
+        if (modeSupplier.get() == SourceSelectionMode.SMART && state.hasEpisode()
                 && (!autoFallback || !state.hasEpisodeTarget())) state.setEpisodeTarget(EpisodeTarget.of(state.getEpisode(), state.getMediaSeason()));
         state.setAutoFallback(autoFallback);
         state.clearPlayRequest();
@@ -282,7 +340,7 @@ public class VodPlaybackController {
 
     public void playbackError(String msg) {
         stopCommunitySkip();
-        if (state.getMedia() != null && SourceSelectionSetting.getMode() == SourceSelectionMode.SMART) reliability.recordFailure(state.getMedia());
+        if (state.getMedia() != null && modeSupplier.get() == SourceSelectionMode.SMART) reliability.recordFailure(state.getMedia());
         host.resetPlaybackForError(msg);
         if (requestedEpisodeMissing || !host.getVodPlayId().isEmpty()) return;
         fallbackPolicy.playbackError();
@@ -426,7 +484,7 @@ public class VodPlaybackController {
 
     public void saveHistory(boolean exit, long time, long position, long duration) {
         History history = exit ? historyForExit() : currentHistory();
-        if (!host.isTimeshiftPlayback() && position > 0 && duration > 0) historyPolicy.updateTime(history, time, position, duration);
+        if (!host.isTimeshiftPlayback() && position > 0 && duration > 0) historyPolicy.applyTime(history, time, position, duration);
         historyPolicy.save(history, exit);
     }
 
@@ -572,13 +630,15 @@ public class VodPlaybackController {
             showMissingEpisode();
             return;
         }
-        if (SourceSelectionSetting.getMode() == SourceSelectionMode.SMART && state.isAutoFallback()) {
+        if (modeSupplier.get() == SourceSelectionMode.SMART && state.isAutoFallback()) {
             fallbackPolicy.emptyDetail();
             return;
         }
         if (host.isFromCollect() || finish) {
+            clearFallbackResume();
             host.finishVod();
         } else if (host.getVodName().isEmpty()) {
+            clearFallbackResume();
             host.renderEmptyDetail();
         } else {
             host.renderFallbackName(host.getVodName());
@@ -617,19 +677,22 @@ public class VodPlaybackController {
             return;
         }
         if (item.getFlags().isEmpty()) {
+            if (!state.isAutoFallback()) clearFallbackResume();
             fallbackPolicy.emptyFlag();
         } else {
-            SmartSourceSelector.FlagSelection selection = SourceSelectionSetting.getMode() == SourceSelectionMode.SMART && state.hasEpisodeTarget()
+            SmartSourceSelector.FlagSelection selection = modeSupplier.get() == SourceSelectionMode.SMART && state.hasEpisodeTarget()
                     ? SmartSourceSelector.selectFlag(item, state.getEpisodeTarget(), state.getHistory().getFlag().getFlag(), reliability)
                     : null;
             if (selection != null) {
-                selectFlag(selection.flag(), true);
-                if (!selection.episode().isSelected()) selectEpisode(selection.episode());
-            } else if (SourceSelectionSetting.getMode() == SourceSelectionMode.SMART && state.hasEpisodeTarget() && state.isAutoFallback()) {
+                applyCrossSiteResumeIfSameEpisode(state.getHistory(), selection.episode());
+                bindFlag(resolveFlag(selection.flag()));
+                selectEpisode(selection.episode());
+            } else if (modeSupplier.get() == SourceSelectionMode.SMART && state.hasEpisodeTarget() && state.isAutoFallback()) {
                 fallbackPolicy.emptyFlag();
                 return;
             } else {
                 selectFlag(state.getHistory().getFlag(), true);
+                clearFallbackResume();
             }
             if (state.getHistory().isRevSort()) reverseEpisode(true);
         }
@@ -637,6 +700,7 @@ public class VodPlaybackController {
 
     private void showMissingEpisode() {
         requestedEpisodeMissing = true;
+        clearFallbackResume();
         clearPreload();
         stopCommunitySkip();
         state.clearPlayRequest();
@@ -648,7 +712,7 @@ public class VodPlaybackController {
     }
 
     private void requestPlayer(Flag flag, Episode episode, boolean replayFromStart) {
-        historyPolicy.updateEpisode(state.getHistory(), flag, episode);
+        historyPolicy.updateEpisode(state.getHistory(), flag, episode, false, state.getMediaSeason());
         communitySkipEnabled = Setting.isCommunitySkipEnabled();
         if (host.getVodPlayId().isEmpty()) communitySkip.prepare(state.getMedia(), state.getHistory(), episode);
         else stopCommunitySkip();
@@ -668,14 +732,111 @@ public class VodPlaybackController {
 
     private void seamless(Flag flag) {
         History history = state.getHistory();
+        Integer sourceSeason = state.getMediaSeason();
+        Integer savedSeason = history != null && history.getMediaSeason() != null
+                ? history.getMediaSeason() : sourceSeason;
         EpisodeTarget target = history == null ? null : state.hasEpisodeTarget() ? state.getEpisodeTarget()
-                : EpisodeTarget.of(history.getEpisode(), state.getMediaSeason());
-        Episode episode = target == null ? null : SmartSourceSelector.findEpisode(flag, target, state.getMediaSeason());
-        if (episode == null && target != null && target.isUnnumbered()) episode = flag.find(history.getVodRemarks(), host.getVodMark().isEmpty());
+                : EpisodeTarget.of(history.getEpisode(), savedSeason);
+        Episode episode = target == null ? null : SmartSourceSelector.findEpisode(flag, target, sourceSeason);
+        if (episode == null && history != null && !state.hasEpisodeTarget()) {
+            episode = findUniqueExactEpisode(flag, history, savedSeason, sourceSeason);
+        }
+        if (episode == null && target != null && target.isUnnumbered()) {
+            episode = flag.find(history.getVodRemarks(), host.getVodMark().isEmpty());
+        }
+        boolean matched = episode != null;
+        boolean activePlayback = state.getPlayingRequest() != null || state.getPendingRequest() != null;
+        if (episode == null && !activePlayback) {
+            episode = firstPlayableEpisode(flag);
+        }
         host.renderQualityVisible(episode != null && episode.isSelected() && state.getQuality().getUrl().isMulti());
-        if (episode == null || episode.isSelected()) return;
-        history.setVodRemarks(episode.getName());
+        if (episode == null || (episode.isSelected() && activePlayback)) return;
+        if (matched) applyCrossSiteResumeIfSameEpisode(history, episode);
         selectEpisode(episode);
+    }
+
+    private void applyCrossSiteResumeIfSameEpisode(History targetHistory, Episode selectedEpisode) {
+        if (targetHistory == null || selectedEpisode == null || fallbackHistory == null || fallbackHistory.getPosition() <= 0) return;
+        if (fallbackHistory.isEpisodeLabelGenerated() || selectedEpisode.isGeneratedLabel()) return;
+        if (!fallbackHistory.getMediaRef().isEmpty() && !targetHistory.getMediaRef().isEmpty()
+                && !fallbackHistory.getMediaRef().equals(targetHistory.getMediaRef())) return;
+        boolean sameWork = fallbackMedia != null && state.getMedia() != null
+                ? isSameWork(fallbackMedia, state.getMedia())
+                : isSameWorkIdentity(MediaMatcher.identity(fallbackHistory.getVodName()), MediaMatcher.identity(targetHistory.getVodName()));
+        if (!sameWork) return;
+        if (!VodHistoryPolicy.matchesEpisode(fallbackHistory, selectedEpisode, false, state.getMediaSeason(), fallbackSourceSeason, false)) return;
+        targetHistory.setPosition(fallbackHistory.getPosition());
+        if (fallbackHistory.getDuration() > 0) targetHistory.setDuration(fallbackHistory.getDuration());
+        targetHistory.setVodRemarks(selectedEpisode.getName());
+        targetHistory.setEpisodeUrl(selectedEpisode.getUrl());
+        targetHistory.setEpisodeLabelGenerated(selectedEpisode.isGeneratedLabel());
+        if (targetHistory.getMediaRef().isEmpty() && !fallbackHistory.getMediaRef().isEmpty()) {
+            targetHistory.setMediaRef(fallbackHistory.getMediaRef());
+            targetHistory.setMediaSeason(fallbackHistory.getMediaSeason());
+            targetHistory.setMediaEpisode(fallbackHistory.getMediaEpisode());
+        }
+        if (targetHistory.getOpening() <= 0 && fallbackHistory.getOpening() > 0) {
+            targetHistory.setOpening(fallbackHistory.getOpening());
+            targetHistory.setOpeningSource(fallbackHistory.getOpeningSource());
+        }
+        if (targetHistory.getEnding() <= 0 && fallbackHistory.getEnding() > 0) {
+            targetHistory.setEnding(fallbackHistory.getEnding());
+            targetHistory.setEndingSource(fallbackHistory.getEndingSource());
+        }
+    }
+
+    static boolean isSameWork(Vod first, Vod second) {
+        return first != null && second != null
+                && isSameWorkIdentity(MediaMatcher.identity(first), MediaMatcher.identity(second));
+    }
+
+    static boolean isSameWorkIdentity(MediaIdentity first, MediaIdentity second) {
+        if (first == null || second == null) return false;
+        if (first.getTitle().isEmpty() || !first.getTitle().equals(second.getTitle())) return false;
+        if (first.getKind() != MediaIdentity.Kind.UNKNOWN && second.getKind() != MediaIdentity.Kind.UNKNOWN
+                && first.getKind() != second.getKind()) return false;
+        if (!first.getYear().isEmpty() && !second.getYear().isEmpty()
+                && !first.getYear().equals(second.getYear())) return false;
+        if (first.getSeason() != null && second.getSeason() != null
+                && !first.getSeason().equals(second.getSeason())) return false;
+        return true;
+    }
+
+    private static Episode findUniqueExactEpisode(Flag flag, History history, Integer savedSeason, Integer sourceSeason) {
+        if (flag == null || history == null) return null;
+        String savedName = history.getVodRemarks().trim();
+        if (savedName.isEmpty()) return null;
+        String savedFlag = history.getVodFlag() == null ? "" : history.getVodFlag();
+        boolean onSavedFlag = savedFlag.isEmpty() || savedFlag.equals(flag.getFlag());
+        if (!onSavedFlag) return null;
+        String savedUrl = history.getEpisodeUrl();
+        if (!savedUrl.isEmpty()) {
+            for (Episode candidate : flag.getEpisodes()) {
+                if (savedUrl.equals(candidate.getUrl())) return null;
+            }
+        }
+        Episode match = null;
+        for (Episode candidate : flag.getEpisodes()) {
+            if (!savedName.equalsIgnoreCase(candidate.getName().trim())) continue;
+            Integer candidateLabelSeason = candidate.isGeneratedLabel() ? null : candidate.getLabel().season();
+            Integer candidateSeason = candidateLabelSeason != null ? candidateLabelSeason : sourceSeason;
+            if (savedSeason != null && candidateSeason != null && !savedSeason.equals(candidateSeason)) continue;
+            if (match != null) {
+                String existingUrl = match.getUrl();
+                if (existingUrl.isEmpty() || !existingUrl.equals(candidate.getUrl())) return null;
+            } else {
+                match = candidate;
+            }
+        }
+        return match;
+    }
+
+    private static Episode firstPlayableEpisode(Flag flag) {
+        if (flag == null || flag.getEpisodes().isEmpty()) return null;
+        for (Episode episode : flag.getEpisodes()) {
+            if (!episode.getUrl().isEmpty()) return episode;
+        }
+        return flag.getEpisodes().get(0);
     }
 
     private void mergeFlag(Flag activated, Flag item) {

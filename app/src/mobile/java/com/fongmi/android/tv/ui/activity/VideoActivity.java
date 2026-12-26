@@ -628,13 +628,18 @@ public class VideoActivity extends PlaybackActivity implements Clock.Callback, C
         updateNavigationKey();
         player().reset();
         player().stop();
+        player().clearMediaItems();
+        player().clear();
+        syncSeekView();
     }
 
     @Override
     public void stopPlaybackForRefresh() {
         mVod.stopCommunitySkip();
         player().stop();
+        player().clearMediaItems();
         player().clear();
+        syncSeekView();
         mClock.setCallback(null);
     }
 
@@ -642,6 +647,7 @@ public class VideoActivity extends PlaybackActivity implements Clock.Callback, C
     public void resetPlaybackForError(String msg) {
         mBinding.swipeLayout.setEnabled(true);
         PlaybackReset.afterError(player(), () -> mClock.setCallback(null));
+        syncSeekView();
         showError(msg);
     }
 
@@ -1266,6 +1272,7 @@ public class VideoActivity extends PlaybackActivity implements Clock.Callback, C
     }
 
     private void setR1Callback() {
+        App.removeCallbacks(mR1);
         if (isScrubbing()) return;
         App.post(mR1, Constant.INTERVAL_HIDE);
     }
@@ -1303,7 +1310,7 @@ public class VideoActivity extends PlaybackActivity implements Clock.Callback, C
     };
 
     private void saveHistory(boolean exit) {
-        boolean owner = service() != null && isOwner();
+        boolean owner = service() != null && isOwner() && !player().isEmpty();
         long position = owner ? player().getPosition() : C.TIME_UNSET;
         long duration = owner ? player().getDuration() : C.TIME_UNSET;
         if (mVod != null) mVod.saveHistory(exit, System.currentTimeMillis(), position, duration);
@@ -1682,8 +1689,13 @@ public class VideoActivity extends PlaybackActivity implements Clock.Callback, C
         else mVod.prevEpisode(true);
     }
 
+    private boolean canSeek() {
+        return service() != null && isNativePlaybackCurrent() && player().canSeek();
+    }
+
     @Override
     public void onSeeking(long time) {
+        if (!canSeek()) return;
         mBinding.widget.action.setImageResource(time > 0 ? R.drawable.ic_widget_forward : R.drawable.ic_widget_rewind);
         mBinding.widget.time.setText(player().getPositionTime(time));
         mBinding.widget.seek.setVisibility(View.VISIBLE);
@@ -1692,6 +1704,7 @@ public class VideoActivity extends PlaybackActivity implements Clock.Callback, C
 
     @Override
     public void onSeekEnd(long time) {
+        if (!canSeek()) return;
         if (mVod != null) mVod.onSeek();
         seekTo(time);
     }
@@ -1707,6 +1720,11 @@ public class VideoActivity extends PlaybackActivity implements Clock.Callback, C
         if (isLock()) return;
         if (!isFullscreen()) {
             enterFullscreen();
+        } else if (isBindingOwner() && !isRedirect() && player() != null && !player().isReleased() && player().isEmpty()) {
+            hideControl();
+            onRefresh();
+        } else if (!isNativePlaybackCurrent()) {
+            return;
         } else if (player().isPlaying()) {
             showControl();
             onPaused();
@@ -1783,9 +1801,10 @@ public class VideoActivity extends PlaybackActivity implements Clock.Callback, C
 
     @Override
     protected void onStop() {
+        if (!isChangingConfigurations() && !isFinishing()) saveHistory(false);
         if (mKeyDown != null) mKeyDown.cancelGesture();
         super.onStop();
-        if (PlayerSetting.isBackgroundOff()) mClock.stop();
+        if (PlayerSetting.isBackgroundOff() && !isInPictureInPictureMode()) mClock.stop();
         if (!isAudioOnly()) setStop(true);
     }
 

@@ -1335,4 +1335,61 @@ class LanSyncCoordinatorTest {
             assertTrue(savedCursor == null || savedCursor.lastPushedLocalSeq == 0L)
         }
     }
+
+    @Test
+    fun pullingLegacyRelease6KeysCanonicalizesAndMergesWithoutDuplicationOrRegression() {
+        val target = LanSyncCoordinator.Target("http://192.168.1.10:9979", "relay")
+        val localNewer = entry("site@@@vod1", position = 900L, revision = 500L)
+        val localOlder = entry("site@@@vod2", position = 100L, revision = 100L)
+        val store = FakeLocalStore(listOf(localNewer, localOlder))
+        val journal = MemoryJournal()
+
+        // Legacy Release 6 relay still sends cid-suffixed keys ("site@@@vod1@@@1" and "site@@@vod2@@@3").
+        val legacyOlderRemote = entry("site@@@vod1@@@1", position = 200L, revision = 200L, device = "legacy-tv")
+        val legacyNewerRemote = entry("site@@@vod2@@@3", position = 750L, revision = 400L, device = "legacy-tv")
+        val remote = FakeRemoteNode(nodeId = "relay-r6", role = "relay")
+        remote.onPull = { _, _ ->
+            LanSyncProtocol.ChangesPage(
+                protocol = LanSyncProtocol.PROTOCOL,
+                nodeId = "relay-r6",
+                epoch = remote.journal.read().epoch,
+                latestSeq = 2L,
+                nextSeq = 2L,
+                hasMore = false,
+                changes = listOf(
+                    LanSyncProtocol.SequencedChange(1L, legacyOlderRemote),
+                    LanSyncProtocol.SequencedChange(2L, legacyNewerRemote)
+                )
+            )
+        }
+        // Bump remote latestSeq so coordinator triggers pull.
+        remote.seed(legacyOlderRemote, legacyNewerRemote)
+
+        val outcome = LanSyncCoordinator.syncTarget(store, journal, remote, target, "self", "secret123456", 1000L)
+        // Only vod2 updates (legacyNewerRemote > localOlder); vod1 keeps newer local progress (900) and pushes canonical key!
+        assertEquals(1, outcome.updated)
+        assertEquals(2, store.entries.size)
+        assertEquals(900L, store.findByKey("site@@@vod1")!!.value.get("position").asLong)
+        assertEquals(750L, store.findByKey("site@@@vod2")!!.value.get("position").asLong)
+        assertNull(store.findByKey("site@@@vod1@@@1"))
+        assertNull(store.findByKey("site@@@vod2@@@3"))
+    }
+
+    @Test
+    fun pullingKnownCanonicalKeyContainingDelimiterDigitsDoesNotStripSuffix() {
+        val target = LanSyncCoordinator.Target("http://192.168.1.10:9979", "relay")
+        val localInitial = entry("siteA@@@show@@@2024", position = 100L, revision = 100L)
+        val store = FakeLocalStore(listOf(localInitial))
+        val journal = MemoryJournal()
+
+        val remoteUpdate = entry("siteA@@@show@@@2024", position = 650L, revision = 500L, device = "phone")
+        val remote = FakeRemoteNode(nodeId = "relay-r7", role = "relay")
+        remote.seed(remoteUpdate)
+
+        val outcome = LanSyncCoordinator.syncTarget(store, journal, remote, target, "self", "secret123456", 1000L)
+        assertEquals(1, outcome.updated)
+        assertEquals(1, store.entries.size)
+        assertEquals(650L, store.findByKey("siteA@@@show@@@2024")!!.value.get("position").asLong)
+        assertNull(store.findByKey("siteA@@@show"))
+    }
 }

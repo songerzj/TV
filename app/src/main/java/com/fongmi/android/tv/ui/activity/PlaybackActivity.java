@@ -357,6 +357,7 @@ public abstract class PlaybackActivity extends BaseActivity implements MediaCont
         MediaController controller = mController;
         if (!isNativePlaybackCurrent() || controller == null) return false;
         PlayerManager player = player();
+        if (!player.canSeek()) return false;
         long targetMs = Math.max(0, player.getPosition() + deltaMs);
         long durationMs = player.getDuration();
         boolean seekToEnd = durationMs > 0 && targetMs >= durationMs;
@@ -455,13 +456,21 @@ public abstract class PlaybackActivity extends BaseActivity implements MediaCont
     protected void onScrubbingChanged(boolean scrubbing) {
     }
 
-    private void syncSeekView() {
-        getSeekView().setPlayer(shouldBindSeekView() ? mController : null);
+    protected void syncSeekView() {
+        boolean bind = shouldBindSeekView();
+        if (!bind) setScrubbing(false);
+        getSeekView().setPlayer(bind ? mController : null);
         updateKeyIncrement();
     }
 
+    private boolean isPlayerIdle() {
+        Player current = player() == null ? null : player().getPlayer();
+        return (current != null && current.getPlaybackState() == Player.STATE_IDLE)
+                || (mController != null && mController.getPlaybackState() == Player.STATE_IDLE);
+    }
+
     private boolean shouldBindSeekView() {
-        return isNativePlaybackCurrent() && mController != null;
+        return isNativePlaybackCurrent() && mController != null && !isPlayerIdle();
     }
 
     private void updateKeyIncrement() {
@@ -818,8 +827,15 @@ public abstract class PlaybackActivity extends BaseActivity implements MediaCont
 
     @Override
     public void onEvents(@NonNull Player player, @NonNull Player.Events events) {
-        if (!isNativePlaybackCurrent()) return;
-        if (events.containsAny(Player.EVENT_TIMELINE_CHANGED, Player.EVENT_POSITION_DISCONTINUITY, Player.EVENT_MEDIA_ITEM_TRANSITION, Player.EVENT_PLAYBACK_STATE_CHANGED, Player.EVENT_AVAILABLE_COMMANDS_CHANGED)) updateKeyIncrement();
+        if (!isNativePlaybackCurrent()) {
+            if (events.containsAny(Player.EVENT_TIMELINE_CHANGED, Player.EVENT_MEDIA_ITEM_TRANSITION, Player.EVENT_PLAYBACK_STATE_CHANGED, Player.EVENT_AVAILABLE_COMMANDS_CHANGED)) {
+                syncSeekView();
+            }
+            return;
+        }
+        if (events.containsAny(Player.EVENT_TIMELINE_CHANGED, Player.EVENT_POSITION_DISCONTINUITY, Player.EVENT_MEDIA_ITEM_TRANSITION, Player.EVENT_PLAYBACK_STATE_CHANGED, Player.EVENT_AVAILABLE_COMMANDS_CHANGED)) {
+            syncSeekView();
+        }
         if (events.contains(Player.EVENT_POSITION_DISCONTINUITY)) {
             AiSubtitleRuntime.get().onPlaybackPositionDiscontinuity();
             if (isOwner()) onPlaybackPositionDiscontinuity();

@@ -1219,4 +1219,79 @@ class LanSyncTransportAndProcessTest {
             assertEquals(listOf("close", "close", "close"), observedConnections)
         }
     }
+
+    @Test
+    fun discoveryFormatsAndScansHttpsAnnounceSchemeAlongsideHttp() {
+        assertEquals("https://192.168.1.5:9979", LanSyncDiscovery.formatBaseUrl("192.168.1.5", 9979, "https"))
+        assertEquals("https://[fd00::1]:9979", LanSyncDiscovery.formatBaseUrl("FD00::1", 9979, "https"))
+        assertEquals("https://192.168.1.5", LanSyncDiscovery.formatBaseUrl("192.168.1.5", 443, "https"))
+        assertEquals("https://[fd00::1]", LanSyncDiscovery.formatBaseUrl("FD00::1", 443, "https"))
+        assertEquals("https://192.168.1.5", LanSyncSettings.normalizeRelayUrl(LanSyncDiscovery.formatBaseUrl("192.168.1.5", 443, "https")))
+        assertEquals("http://192.168.1.5:80", LanSyncDiscovery.formatBaseUrl("192.168.1.5", 80, "http"))
+        assertEquals("http://192.168.1.5:80", LanSyncSettings.normalizeRelayUrl(LanSyncDiscovery.formatBaseUrl("192.168.1.5", 80, "http")))
+        assertEquals("http://192.168.1.5:9978", LanSyncDiscovery.formatBaseUrl("192.168.1.5", 9978, "http"))
+
+        DatagramSocket(0, InetAddress.getByName("127.0.0.1")).use { fakeResponder ->
+            fakeResponder.soTimeout = 1000
+            val thread = Thread {
+                val buf = ByteArray(2048)
+                val req = DatagramPacket(buf, buf.size)
+                try {
+                    fakeResponder.receive(req)
+                    val replies = listOf(
+                        LanSyncProtocol.DiscoveryPacket.announce(
+                            nodeId = "relay-tls-443",
+                            role = "relay",
+                            name = "TLS-443-Relay",
+                            deviceType = "relay",
+                            httpPort = 443,
+                            authRequired = true,
+                            groupHash = testGroupHash,
+                            scheme = "https"
+                        ),
+                        LanSyncProtocol.DiscoveryPacket.announce(
+                            nodeId = "relay-tls",
+                            role = "relay",
+                            name = "TLS-Relay",
+                            deviceType = "relay",
+                            httpPort = 9979,
+                            authRequired = true,
+                            groupHash = testGroupHash,
+                            scheme = "https"
+                        ),
+                        LanSyncProtocol.DiscoveryPacket.announce(
+                            nodeId = "peer-http",
+                            role = "peer",
+                            name = "Plain-TV",
+                            deviceType = "tv",
+                            httpPort = 9978,
+                            authRequired = true,
+                            groupHash = testGroupHash
+                        )
+                    )
+                    for (reply in replies) {
+                        val bytes = reply.encode().toByteArray(Charsets.UTF_8)
+                        fakeResponder.send(DatagramPacket(bytes, bytes.size, req.address, req.port))
+                    }
+                } catch (_: IOException) {
+                }
+            }
+            thread.start()
+            try {
+                val nodes = LanSyncDiscovery.scanTargets(
+                    targets = listOf(InetAddress.getByName("127.0.0.1")),
+                    selfNodeId = "node-self",
+                    groupHash = testGroupHash,
+                    timeoutMs = 350L,
+                    port = fakeResponder.localPort
+                )
+                assertEquals(listOf("relay-tls-443", "relay-tls", "peer-http"), nodes.map { it.nodeId })
+                assertEquals("https://127.0.0.1", nodes[0].baseUrl)
+                assertEquals("https://127.0.0.1:9979", nodes[1].baseUrl)
+                assertEquals("http://127.0.0.1:9978", nodes[2].baseUrl)
+            } finally {
+                thread.join(1500L)
+            }
+        }
+    }
 }

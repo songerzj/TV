@@ -111,6 +111,19 @@ object LanSyncDialog {
         var scanning = false
         var syncing = false
         var scanGeneration = 0L
+        var scanPickerDialog: AlertDialog? = null
+        var showingLiveSummary = true
+
+        fun dismissScanPicker() {
+            val picker = scanPickerDialog
+            scanPickerDialog = null
+            dismissDialogSafely(
+                isShowing = picker?.isShowing == true,
+                isDestroyed = isContextDestroyed(context)
+            ) {
+                picker?.dismiss()
+            }
+        }
 
         fun updateBusyUi() {
             progress.visibility = if (scanning || syncing) View.VISIBLE else View.GONE
@@ -119,24 +132,55 @@ object LanSyncDialog {
             dialog.getButton(AlertDialog.BUTTON_NEUTRAL)?.isEnabled = !syncing
         }
 
-        dialog.setOnDismissListener {
+        val statusListener = createLifecycleStatusListener(
+            manager = LanSyncManager.get(),
+            isAlive = { isContextAlive(context) }
+        ) {
+            onChanged?.run()
+            if (showingLiveSummary && !scanning && !syncing && dialog.isShowing) {
+                status.text = statusSummary(context)
+            }
+        }
+        LanSyncManager.get().addStatusListener(statusListener)
+
+        fun cleanupDialogHooks() {
             scanGeneration += 1L
             scanning = false
+            dismissScanPicker()
+            LanSyncManager.get().removeStatusListener(statusListener)
+        }
+
+        form.addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
+            override fun onViewAttachedToWindow(v: View) = Unit
+
+            override fun onViewDetachedFromWindow(v: View) {
+                cleanupDialogHooks()
+            }
+        })
+
+        dialog.setOnDismissListener {
+            cleanupDialogHooks()
         }
 
         fun saveForm(): LanSyncSettings.Options {
-            val options = LanSyncSettings.Options(
+            val previous = LanSyncSettings.get()
+            val options = buildOptionsForSave(
                 enabled = enabledBox.isChecked,
-                relayUrl = text(relayUrlInput),
-                token = text(tokenInput),
-                allowP2pFallback = p2pBox.isChecked
+                draftRelayUrl = text(relayUrlInput),
+                draftToken = text(tokenInput),
+                allowP2pFallback = p2pBox.isChecked,
+                previous = previous
             )
-            val previousFingerprint = LanSyncSettings.get().fingerprint()
+            val previousFingerprint = previous.fingerprint()
             LanSyncSettings.save(options)
             val persisted = LanSyncSettings.get()
             if (text(relayUrlInput) != persisted.relayUrl) {
                 relayUrlInput.setText(persisted.relayUrl)
                 relayUrlInput.setSelection(persisted.relayUrl.length)
+            }
+            if (text(tokenInput) != persisted.token) {
+                tokenInput.setText(persisted.token)
+                tokenInput.setSelection(persisted.token.length)
             }
             if (persisted.fingerprint() != previousFingerprint) {
                 LanSyncManager.get().onSettingsChanged()
@@ -147,8 +191,10 @@ object LanSyncDialog {
 
         scanButton.setOnClickListener {
             if (scanning || syncing) return@setOnClickListener
+            dismissScanPicker()
             val myScanGen = ++scanGeneration
             scanning = true
+            showingLiveSummary = false
             updateBusyUi()
             status.setText(R.string.lan_sync_scanning)
             LanSyncManager.get().scanLan { nodes ->
@@ -161,6 +207,7 @@ object LanSyncDialog {
                     status.setText(R.string.lan_sync_scan_empty)
                     return@scanLan
                 }
+                showingLiveSummary = true
                 status.text = statusSummary(context)
                 val currentToken = text(tokenInput).trim()
                 val expectedHash = if (currentToken.isNotEmpty()) {
@@ -176,18 +223,13 @@ object LanSyncDialog {
                 } catch (_: IllegalArgumentException) {
                     ""
                 }
-                val selectedIndex = if (currentRelay.isNotEmpty()) {
-                    nodes.indexOfFirst {
-                        it.role.equals(LanSyncCoordinator.ROLE_RELAY, ignoreCase = true) &&
-                            it.baseUrl.equals(currentRelay, ignoreCase = true)
-                    }
-                } else {
-                    -1
-                }
-                MaterialAlertDialogBuilder(themed)
+                val selectedIndex = findSelectedRelayIndex(nodes, currentRelay)
+                dismissScanPicker()
+                val pickerDialog = MaterialAlertDialogBuilder(themed)
                     .setTitle(R.string.lan_sync_scan_title)
                     .setSingleChoiceItems(labels, selectedIndex) { picker, which ->
                         val picked = nodes[which]
+                        showingLiveSummary = false
                         if (picked.role.equals(LanSyncCoordinator.ROLE_RELAY, ignoreCase = true)) {
                             relayUrlInput.setText(picked.baseUrl)
                             relayUrlInput.setSelection(picked.baseUrl.length)
@@ -207,11 +249,18 @@ object LanSyncDialog {
                     }
                     .setNegativeButton(R.string.dialog_negative, null)
                     .show()
+                scanPickerDialog = pickerDialog
+                pickerDialog.setOnDismissListener {
+                    if (scanPickerDialog === pickerDialog) {
+                        scanPickerDialog = null
+                    }
+                }
             }
         }
 
         dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener {
             scanGeneration += 1L
+            dismissScanPicker()
             if (scanning) {
                 scanning = false
                 updateBusyUi()
@@ -220,6 +269,7 @@ object LanSyncDialog {
                 saveForm()
                 dialog.dismiss()
             } catch (error: RuntimeException) {
+                showingLiveSummary = false
                 status.setText(errorTextRes(error.message))
             }
         }
@@ -227,17 +277,21 @@ object LanSyncDialog {
         dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
             if (scanning || syncing) return@setOnClickListener
             scanGeneration += 1L
+            dismissScanPicker()
             val persisted = try {
                 saveForm()
             } catch (error: RuntimeException) {
+                showingLiveSummary = false
                 status.setText(errorTextRes(error.message))
                 return@setOnClickListener
             }
             if (!persisted.enabled) {
+                showingLiveSummary = false
                 status.setText(R.string.lan_sync_enable_first)
                 return@setOnClickListener
             }
             syncing = true
+            showingLiveSummary = false
             updateBusyUi()
             status.setText(R.string.lan_sync_running)
             LanSyncManager.get().syncNow { result ->
@@ -253,6 +307,44 @@ object LanSyncDialog {
         }
 
         return dialog
+    }
+
+    internal fun buildOptionsForSave(
+        enabled: Boolean,
+        draftRelayUrl: String,
+        draftToken: String,
+        allowP2pFallback: Boolean,
+        previous: LanSyncSettings.Options
+    ): LanSyncSettings.Options {
+        if (enabled) {
+            return LanSyncSettings.Options(
+                enabled = true,
+                relayUrl = draftRelayUrl,
+                token = draftToken,
+                allowP2pFallback = allowP2pFallback
+            )
+        }
+        val safeRelayUrl = try {
+            LanSyncSettings.normalizeRelayUrl(draftRelayUrl)
+        } catch (_: IllegalArgumentException) {
+            try {
+                LanSyncSettings.normalizeRelayUrl(previous.relayUrl)
+            } catch (_: IllegalArgumentException) {
+                ""
+            }
+        }
+        val trimmedDraftToken = draftToken.trim()
+        val safeToken = when {
+            trimmedDraftToken.isEmpty() || LanSyncSettings.isValidToken(trimmedDraftToken) -> trimmedDraftToken
+            previous.token.trim().let { it.isEmpty() || LanSyncSettings.isValidToken(it) } -> previous.token.trim()
+            else -> ""
+        }
+        return LanSyncSettings.Options(
+            enabled = false,
+            relayUrl = safeRelayUrl,
+            token = safeToken,
+            allowP2pFallback = allowP2pFallback
+        )
     }
 
     @JvmStatic
@@ -368,15 +460,74 @@ object LanSyncDialog {
     internal fun displayHostPort(baseUrl: String): String =
         baseUrl.trim().trimEnd('/').removePrefix("http://").removePrefix("https://")
 
+    internal fun createLifecycleStatusListener(
+        manager: LanSyncManager,
+        isAlive: () -> Boolean,
+        onAlive: () -> Unit
+    ): Runnable = object : Runnable {
+        override fun run() {
+            if (!isAlive()) {
+                manager.removeStatusListener(this)
+                return
+            }
+            onAlive()
+        }
+    }
+
+    internal fun dismissDialogSafely(
+        isShowing: Boolean,
+        isDestroyed: Boolean,
+        dismiss: () -> Unit
+    ) {
+        if (!isShowing || isDestroyed) return
+        try {
+            dismiss()
+        } catch (_: IllegalArgumentException) {
+        }
+    }
+
+    internal fun findSelectedRelayIndex(
+        nodes: List<LanSyncDiscovery.DiscoveredNode>,
+        normalizedCurrentRelay: String
+    ): Int {
+        if (normalizedCurrentRelay.isEmpty()) return -1
+        return nodes.indexOfFirst { node ->
+            if (!node.role.equals(LanSyncCoordinator.ROLE_RELAY, ignoreCase = true)) {
+                false
+            } else {
+                val normalizedNode = try {
+                    LanSyncSettings.normalizeRelayUrl(node.baseUrl)
+                } catch (_: IllegalArgumentException) {
+                    node.baseUrl
+                }
+                normalizedNode.equals(normalizedCurrentRelay, ignoreCase = true)
+            }
+        }
+    }
+
+    internal fun isActivityContextAlive(isFinishing: Boolean, isDestroyed: Boolean): Boolean =
+        !isFinishing && !isDestroyed
+
     private fun isContextAlive(context: Context): Boolean {
         var current: Context? = context
         while (current is ContextWrapper) {
             if (current is Activity) {
-                return !current.isFinishing && !current.isDestroyed
+                return isActivityContextAlive(current.isFinishing, current.isDestroyed)
             }
             current = current.baseContext
         }
         return true
+    }
+
+    private fun isContextDestroyed(context: Context): Boolean {
+        var current: Context? = context
+        while (current is ContextWrapper) {
+            if (current is Activity) {
+                return current.isDestroyed
+            }
+            current = current.baseContext
+        }
+        return false
     }
 
     private fun text(input: TextInputEditText): String = input.text?.toString().orEmpty()

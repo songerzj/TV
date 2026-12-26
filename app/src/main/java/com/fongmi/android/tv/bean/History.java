@@ -20,13 +20,17 @@ import com.fongmi.android.tv.impl.Diffable;
 import com.fongmi.android.tv.source.EpisodeLabelParser;
 import com.fongmi.android.tv.source.EpisodeTarget;
 import com.fongmi.android.tv.source.SmartSourceSelector;
+import com.fongmi.android.tv.sync.lan.LanHistoryMapper;
 import com.google.gson.annotations.SerializedName;
 import com.google.gson.reflect.TypeToken;
 
 import java.lang.reflect.Type;
+import java.util.ArrayList;
 import java.util.Collections;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Objects;
+import java.util.Set;
 import java.util.concurrent.TimeUnit;
 
 @Entity(indices = {@Index(value = {"cid", "createTime"})})
@@ -139,8 +143,63 @@ public class History implements Diffable<History> {
         return AppDatabase.get().getHistoryDao().find(cid, System.currentTimeMillis() - Constant.HISTORY_TIME);
     }
 
+    public static List<History> getAll(int cid) {
+        return AppDatabase.get().getHistoryDao().findAll(cid);
+    }
+
     public static History find(String key) {
         return AppDatabase.get().getHistoryDao().find(VodConfig.getCid(), key);
+    }
+
+    public static History findByKeyOrCanonical(int cid, String key) {
+        if (key == null || key.isEmpty()) return null;
+        History exact = AppDatabase.get().getHistoryDao().find(cid, key);
+        if (exact != null) return exact;
+        return findCanonicalMatch(key, getAll(cid));
+    }
+
+    public static History findBySource(int cid, String siteKey, String vodId) {
+        if (siteKey == null || siteKey.isEmpty() || vodId == null || vodId.isEmpty()) return null;
+        String key = siteKey + AppDatabase.SYMBOL + vodId + AppDatabase.SYMBOL + cid;
+        return findByKeyOrCanonical(cid, key);
+    }
+
+    public static boolean hasCanonicalVideoIdentity(String key) {
+        if (key == null || key.isEmpty()) return false;
+        String canonical = LanHistoryMapper.canonicalKey(key);
+        int sep = canonical.indexOf(AppDatabase.SYMBOL);
+        return sep > 0 && sep + AppDatabase.SYMBOL.length() < canonical.length();
+    }
+
+    public static History findCanonicalMatch(String targetKey, List<History> candidates) {
+        if (!hasCanonicalVideoIdentity(targetKey) || candidates == null || candidates.isEmpty()) return null;
+        String canonical = LanHistoryMapper.canonicalKey(targetKey);
+        History best = null;
+        for (History row : candidates) {
+            if (row == null) continue;
+            String rowKey = row.getKey();
+            if (rowKey == null || rowKey.isEmpty()) continue;
+            if (!canonical.equals(LanHistoryMapper.canonicalKey(rowKey))) continue;
+            if (best == null || row.getCreateTime() > best.getCreateTime()
+                    || (row.getCreateTime() == best.getCreateTime()
+                    && targetKey.equals(rowKey) && !targetKey.equals(best.getKey()))) {
+                best = row;
+            }
+        }
+        return best;
+    }
+
+    public static List<String> findStaleCanonicalKeys(String targetKey, List<History> candidates) {
+        if (!hasCanonicalVideoIdentity(targetKey) || candidates == null || candidates.isEmpty()) return Collections.emptyList();
+        String canonical = LanHistoryMapper.canonicalKey(targetKey);
+        Set<String> stale = new LinkedHashSet<>();
+        for (History row : candidates) {
+            if (row == null) continue;
+            String rowKey = row.getKey();
+            if (rowKey == null || rowKey.isEmpty() || targetKey.equals(rowKey)) continue;
+            if (canonical.equals(LanHistoryMapper.canonicalKey(rowKey))) stale.add(rowKey);
+        }
+        return stale.isEmpty() ? Collections.emptyList() : new ArrayList<>(stale);
     }
 
     public String getMediaRef() { return mediaRef == null ? "" : mediaRef; }
@@ -345,11 +404,18 @@ public class History implements Diffable<History> {
     }
 
     public String getSiteKey() {
-        return getKey().split(AppDatabase.SYMBOL)[0];
+        String key = getKey();
+        if (key == null) return "";
+        String[] parts = key.split(AppDatabase.SYMBOL, -1);
+        return parts.length > 0 ? parts[0] : "";
     }
 
     public String getVodId() {
-        return getKey().split(AppDatabase.SYMBOL)[1];
+        String key = getKey();
+        if (key == null) return "";
+        String canonical = LanHistoryMapper.canonicalKeyForRow(key, getCid());
+        int sep = canonical.indexOf(AppDatabase.SYMBOL);
+        return sep >= 0 ? canonical.substring(sep + AppDatabase.SYMBOL.length()) : "";
     }
 
     public Flag getFlag() {
@@ -377,7 +443,7 @@ public class History implements Diffable<History> {
     private boolean shouldMerge(History item, boolean force) {
         if (getCid() != item.getCid()) return false;
         if (!sameMediaContext(item)) return false;
-        if (!force && getKey().equals(item.getKey())) return false;
+        if (!force && Objects.equals(getKey(), item.getKey())) return false;
         if (getDuration() <= 0 || item.getDuration() <= 0) return true;
         return Math.abs(getDuration() - item.getDuration()) <= TimeUnit.MINUTES.toMillis(10);
     }
@@ -513,6 +579,13 @@ public class History implements Diffable<History> {
 
     @Override
     public boolean isSameContent(History other) {
-        return getVodName().equals(other.getVodName()) && getVodPic().equals(other.getVodPic()) && getCreateTime() == other.getCreateTime();
+        if (other == null) return false;
+        return Objects.equals(getVodName(), other.getVodName())
+                && Objects.equals(getVodPic(), other.getVodPic())
+                && Objects.equals(getVodFlag(), other.getVodFlag())
+                && Objects.equals(getVodRemarks(), other.getVodRemarks())
+                && getPosition() == other.getPosition()
+                && getDuration() == other.getDuration()
+                && getCreateTime() == other.getCreateTime();
     }
 }

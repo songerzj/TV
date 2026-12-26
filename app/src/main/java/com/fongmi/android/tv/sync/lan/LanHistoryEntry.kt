@@ -82,6 +82,15 @@ class LanHistoryEntry(
 
     fun fingerprint(): String = SyncDocument.hash(canonicalValue)
 
+    fun copy(
+        scope: String = this.scope,
+        key: String = this.key,
+        revision: Long = this.revision,
+        device: String = this.device,
+        deleted: Boolean = this.deleted,
+        value: JsonObject = this.value
+    ): LanHistoryEntry = LanHistoryEntry(scope, key, revision, device, deleted, value)
+
     fun changed(revision: Long, device: String): LanHistoryEntry =
         LanHistoryEntry(scope, key, revision, device, false, normalizedValue)
 
@@ -179,9 +188,13 @@ class LanHistoryEntry(
             return parsed.toString() == value && MEDIA_REF_REGEX.matches(value)
         }
 
+        private fun isPythonSpace(ch: Char): Boolean =
+            ch == '\u0085' || Character.isWhitespace(ch) || Character.isSpaceChar(ch)
+
         fun isPortableVodPic(value: String?): Boolean {
-            if (value.isNullOrEmpty() || value != value.trim()) return false
-            if (value.any { it.code < 0x20 || it.code == 0x7F }) return false
+            if (value.isNullOrEmpty()) return false
+            if (isPythonSpace(value.first()) || isPythonSpace(value.last())) return false
+            if (value.any { ch -> ch.code < 0x20 || ch.code in 0x7F..0x9F }) return false
             val schemeEnd = value.indexOf("://")
             if (schemeEnd <= 0) return false
             val authorityStart = schemeEnd + 3
@@ -194,7 +207,9 @@ class LanHistoryEntry(
                 }
             }
             val authority = value.substring(authorityStart, authorityEnd)
-            if (authority.isEmpty() || '@' in authority || authority.any { it.isWhitespace() }) return false
+            if (authority.isEmpty() || '@' in authority || '\\' in authority || authority.any(::isPythonSpace)) {
+                return false
+            }
             if (!SyncDocument.portableSubscription(value)) return false
             val url = value.toHttpUrlOrNull() ?: return false
             for (key in url.queryParameterNames) {

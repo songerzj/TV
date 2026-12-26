@@ -347,10 +347,14 @@ final class LibraryResourcesController {
         boolean previous = requestHistory != null && source.getSiteKey().equals(previousSite) && source.getId().equals(previousId);
         ListenableFuture<VersionsResolved> request = Task.submit(() -> {
             Vod detail = cached == null ? hydrate(source) : cached;
-            History progress = sourceSeason ? History.findByMedia(LibraryIdentity.reference(source, VodConfig.getCid())) : requestHistory;
+            int cid = VodConfig.getCid();
+            History progress = sourceSeason ? findSourceHistory(source, cid)
+                    : requestHistory != null ? requestHistory : findSourceHistory(source, cid);
             LibrarySourceVersions versions = LibrarySourceVersions.create(detail, target, progress, sourceSeason ? source.getPlayId() : "");
+            boolean effectivePrevious = previous
+                    || (progress != null && source.getSiteKey().equals(progress.getSiteKey()) && source.getId().equals(progress.getVodId()));
             SmartSourceSelector.FlagSelection single = !sourceSeason && versions.getFileCount() == 1
-                    ? find(detail, requestMovie, target, previous, requestHistory, requestSeason) : null;
+                    ? find(detail, requestMovie, target, effectivePrevious, progress, requestSeason) : null;
             return new VersionsResolved(versions, single);
         }, Constant.TIMEOUT_VOD, true);
         pending = request;
@@ -366,6 +370,13 @@ final class LibraryResourcesController {
             finishSelection();
             listener.onVersionsFailed(source);
         })), MoreExecutors.directExecutor());
+    }
+
+    private static History findSourceHistory(Vod source, int cid) {
+        if (source == null) return null;
+        History byMedia = History.findByMedia(LibraryIdentity.reference(source, cid));
+        if (byMedia != null) return byMedia;
+        return History.findBySource(cid, source.getSiteKey(), source.getId());
     }
 
     void playbackFailed(Vod failed, int message) {

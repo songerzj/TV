@@ -279,9 +279,12 @@ public class Config {
     }
 
     public void delete() {
-        AppDatabase.get().getConfigDao().delete(getUrl(), getType());
-        History.delete(getId());
-        Keep.delete(getId());
+        AppDatabase db = AppDatabase.get();
+        db.runInTransaction(() -> {
+            db.getConfigDao().delete(getUrl(), getType());
+            db.getHistoryDao().delete(getId());
+            db.getKeepDao().delete(getId());
+        });
     }
 
     @NonNull

@@ -260,4 +260,219 @@ public class VodHistoryPolicyTest {
         copy.invoke(source, current);
         assertEquals(50_000, current.getOpening());
     }
+
+    @Test
+    public void shouldFallbackToNewestLegacyPollutedKeyAndDeleteStaleRowsOnSave() {
+        InMemoryStore store = new InMemoryStore(1);
+        History olderBare = new History();
+        olderBare.setKey("siteA@@@vod123");
+        olderBare.setCid(1);
+        olderBare.setVodName("庆余年");
+        olderBare.setVodFlag("夸克");
+        olderBare.setVodRemarks("第03集");
+        olderBare.setPosition(300_000L);
+        olderBare.setDuration(2_700_000L);
+        olderBare.setCreateTime(1_000L);
+        store.put(olderBare);
+
+        History newerPolluted = new History();
+        newerPolluted.setKey("siteA@@@vod123@@@2");
+        newerPolluted.setCid(1);
+        newerPolluted.setVodName("庆余年");
+        newerPolluted.setVodFlag("夸克");
+        newerPolluted.setVodRemarks("第12集");
+        newerPolluted.setPosition(1_380_000L);
+        newerPolluted.setDuration(2_700_000L);
+        newerPolluted.setCreateTime(3_000L);
+        store.put(newerPolluted);
+
+        History unrelated = new History();
+        unrelated.setKey("siteA@@@other@@@2");
+        unrelated.setCid(1);
+        unrelated.setVodName("其他剧");
+        unrelated.setCreateTime(4_000L);
+        store.put(unrelated);
+
+        com.fongmi.android.tv.bean.Vod vod = new com.fongmi.android.tv.bean.Vod();
+        vod.setName("庆余年");
+
+        VodHistoryPolicy policy = new VodHistoryPolicy(store);
+        History migrated = policy.findOrCreate("siteA@@@vod123@@@1", "", vod);
+
+        assertEquals("siteA@@@vod123@@@1", migrated.getKey());
+        assertEquals(1, migrated.getCid());
+        assertEquals("第12集", migrated.getVodRemarks());
+        assertEquals(1_380_000L, migrated.getPosition());
+        assertEquals(2_700_000L, migrated.getDuration());
+        // Stale rows are kept until a save/sync actually commits the migrated key.
+        assertTrue(store.contains(1, "siteA@@@vod123@@@2"));
+        assertTrue(store.contains(1, "siteA@@@vod123"));
+
+        policy.save(migrated, false);
+
+        assertTrue(store.contains(1, "siteA@@@vod123@@@1"));
+        assertEquals(1_380_000L, store.find(1, "siteA@@@vod123@@@1").getPosition());
+        assertFalse(store.contains(1, "siteA@@@vod123@@@2"));
+        assertFalse(store.contains(1, "siteA@@@vod123"));
+        assertTrue(store.contains(1, "siteA@@@other@@@2"));
+        assertEquals(1, store.playbackSavedCalls);
+        assertFalse(store.lastSavedExit);
+        assertEquals(0, store.refreshHistoryCalls);
+    }
+
+    @Test
+    public void shouldReturnExactKeyWithoutScanningLegacyRowsAndCleanUpOnSync() {
+        InMemoryStore store = new InMemoryStore(1);
+        History exact = new History();
+        exact.setKey("siteA@@@vod123@@@1");
+        exact.setCid(1);
+        exact.setVodRemarks("第08集");
+        exact.setPosition(600_000L);
+        exact.setDuration(2_400_000L);
+        store.put(exact);
+
+        com.fongmi.android.tv.bean.Vod vod = new com.fongmi.android.tv.bean.Vod();
+        vod.setName("Show");
+        VodHistoryPolicy policy = new VodHistoryPolicy(store);
+        History found = policy.findOrCreate("siteA@@@vod123@@@1", "", vod);
+
+        assertEquals("第08集", found.getVodRemarks());
+        assertEquals(0, store.findAllCalls);
+
+        // Now verify sync() also deletes stale migrated keys.
+        History legacy = new History();
+        legacy.setKey("siteB@@@vod999@@@5");
+        legacy.setCid(1);
+        legacy.setVodRemarks("第04集");
+        legacy.setPosition(120_000L);
+        legacy.setDuration(2_400_000L);
+        store.put(legacy);
+
+        History migrated = policy.findOrCreate("siteB@@@vod999@@@1", "", vod);
+        policy.sync(migrated);
+        assertTrue(store.contains(1, "siteB@@@vod999@@@1"));
+        assertFalse(store.contains(1, "siteB@@@vod999@@@5"));
+        assertEquals(1, store.progressTickCalls);
+    }
+
+    @Test
+    public void shouldMatchEpisodesSemanticallyAndApplyTimeWithoutSyncing() {
+        InMemoryStore store = new InMemoryStore(1);
+        VodHistoryPolicy policy = new VodHistoryPolicy(store);
+        History history = new History();
+        history.setVodRemarks("第12集");
+        history.setEpisodeUrl("");
+        history.setPosition(900_000L);
+        history.setDuration(2_700_000L);
+
+        assertTrue(VodHistoryPolicy.matchesEpisode(history, Episode.create("Episode 12", "u-12"), false, 1));
+        assertFalse(VodHistoryPolicy.matchesEpisode(history, Episode.create("Episode 1", "u-1"), false, 1));
+
+        policy.applyTime(history, 9_999L, 950_000L, 2_700_000L);
+        assertEquals(9_999L, history.getCreateTime());
+        assertEquals(950_000L, history.getPosition());
+        assertEquals(2_700_000L, history.getDuration());
+        assertEquals(0, store.saveCalls);
+        assertEquals(0, store.progressTickCalls);
+    }
+
+    @Test
+    public void shouldGuardEmptyNamesSeasonConflictsAndGeneratedLabelsInMatchesEpisode() {
+        // Empty vodRemarks / empty episode name must never match.
+        History emptyHistory = new History();
+        emptyHistory.setVodRemarks("");
+        assertFalse(VodHistoryPolicy.matchesEpisode(emptyHistory, Episode.create("", "u-empty"), false, 1));
+
+        // Exact-name match must NOT bypass multi-season conflicts.
+        History season2History = new History();
+        season2History.setMediaSeason(2);
+        season2History.setVodRemarks("第05集");
+        assertFalse(VodHistoryPolicy.matchesEpisode(season2History, Episode.create("第05集", "s1-5"), false, 1));
+        assertTrue(VodHistoryPolicy.matchesEpisode(season2History, Episode.create("第05集", "s2-5"), false, 2));
+
+        // Implicit source season mismatch must also be rejected before exact-name match.
+        History implicitSeason2 = new History();
+        implicitSeason2.setVodRemarks("第05集");
+        assertFalse(VodHistoryPolicy.matchesEpisode(implicitSeason2, Episode.create("第05集", "s1-5"), false, 1, 2, true));
+        assertTrue(VodHistoryPolicy.matchesEpisode(implicitSeason2, Episode.create("第05集", "s2-5"), false, 2, 2, true));
+
+        // Cross-site (allowGeneratedNameMatch=false) rejects bare episode on mixed-season catalogue (sourceSeason=null)
+        // when savedSeason is known, while same-source (allowGeneratedNameMatch=true) allows exact-name match.
+        assertFalse(VodHistoryPolicy.matchesEpisode(season2History, Episode.create("第05集", "mixed-5"), false, null, 2, false));
+        assertTrue(VodHistoryPolicy.matchesEpisode(season2History, Episode.create("第05集", "mixed-5"), false, null, 2, true));
+
+        // Generated labels match only on same-source when both are generated, never cross-site or mixed generated/parsed.
+        History genHistory = new History();
+        genHistory.setVodRemarks("05");
+        genHistory.setEpisodeLabelGenerated(true);
+        Episode genEpisode = Episode.create("05", "g-5");
+        genEpisode.setGeneratedLabel(true);
+        Episode parsedEpisode = Episode.create("05", "p-5");
+
+        assertTrue(VodHistoryPolicy.matchesEpisode(genHistory, genEpisode, false, 1, 1, true));
+        assertFalse(VodHistoryPolicy.matchesEpisode(genHistory, genEpisode, false, 1, 1, false));
+        assertFalse(VodHistoryPolicy.matchesEpisode(genHistory, parsedEpisode, false, 1, 1, true));
+    }
+
+    static final class InMemoryStore implements VodHistoryPolicy.Store {
+        final int cid;
+        boolean incognito;
+        final java.util.Map<String, History> rows = new java.util.LinkedHashMap<>();
+        int findAllCalls;
+        int saveCalls;
+        int playbackSavedCalls;
+        boolean lastSavedExit;
+        int progressTickCalls;
+        int refreshHistoryCalls;
+
+        InMemoryStore(int cid) {
+            this.cid = cid;
+        }
+
+        private static String mapKey(int cid, String key) {
+            return cid + "\0" + key;
+        }
+
+        void put(History history) {
+            rows.put(mapKey(history.getCid(), history.getKey()), history.copy());
+        }
+
+        boolean contains(int cid, String key) {
+            return rows.containsKey(mapKey(cid, key));
+        }
+
+        @Override public int currentCid() { return cid; }
+        @Override public boolean isIncognito() { return incognito; }
+        @Override public History find(int cid, String key) {
+            History found = rows.get(mapKey(cid, key));
+            return found == null ? null : found.copy();
+        }
+        @Override public java.util.List<History> findAll(int cid) {
+            findAllCalls++;
+            java.util.List<History> list = new java.util.ArrayList<>();
+            for (History row : rows.values()) {
+                if (row.getCid() == cid) list.add(row.copy());
+            }
+            return list;
+        }
+        @Override public void save(History history, boolean merge) {
+            saveCalls++;
+            rows.put(mapKey(history.getCid(), history.getKey()), history.copy());
+        }
+        @Override public void delete(int cid, String key) { rows.remove(mapKey(cid, key)); }
+        @Override public void onPlaybackSaved(boolean exit) { playbackSavedCalls++; lastSavedExit = exit; }
+        @Override public void onPlaybackProgressTick() { progressTickCalls++; }
+        @Override public void refreshHistory() { refreshHistoryCalls++; }
+        @Override public void execute(Runnable action) { action.run(); }
+        @Override public void findEpisode(History history, java.util.List<Flag> flags) {
+            if (flags == null || flags.isEmpty()) return;
+            history.setVodFlag(flags.get(0).getFlag());
+            if (!flags.get(0).getEpisodes().isEmpty()) {
+                Episode first = flags.get(0).getEpisodes().get(0);
+                history.setVodRemarks(first.getName());
+                history.setEpisodeUrl(first.getUrl());
+                history.setEpisodeLabelGenerated(first.isGeneratedLabel());
+            }
+        }
+    }
 }

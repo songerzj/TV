@@ -50,7 +50,7 @@ public final class SmartSourceSelector {
     public static FlagSelection selectFlag(Vod source, EpisodeTarget target, String preferredFlag, SourceReliabilityStore reliability) {
         if (source == null || target == null || source.getFlags().isEmpty()) return null;
         FlagSelection best = null;
-        Integer season = MediaMatcher.identity(source).getSeason();
+        Integer season = implicitEpisodeSeason(source);
         int reliabilityScore = reliability == null ? 0 : reliability.score(source);
         for (Flag flag : source.getFlags()) {
             Episode episode = findEpisode(flag, target, season);

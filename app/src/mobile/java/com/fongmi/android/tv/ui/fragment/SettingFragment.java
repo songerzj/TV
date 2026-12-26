@@ -34,6 +34,7 @@ import com.fongmi.android.tv.setting.PlayerSetting;
 import com.fongmi.android.tv.setting.Setting;
 import com.fongmi.android.tv.setting.SourceSelectionSetting;
 import com.fongmi.android.tv.source.SourceSelectionMode;
+import com.fongmi.android.tv.sync.lan.LanSyncManager;
 import com.fongmi.android.tv.ui.activity.HomeActivity;
 import com.fongmi.android.tv.ui.base.BaseFragment;
 import com.fongmi.android.tv.ui.dialog.AppLanguageDialog;
@@ -69,6 +70,8 @@ public class SettingFragment extends BaseFragment implements ConfigListener, Sit
 
     private FragmentSettingBinding mBinding;
     private String[] size;
+    private final Runnable mLanSyncObserver = this::refreshLanSyncText;
+    private androidx.appcompat.app.AlertDialog mLanSyncDialog;
 
     public static SettingFragment newInstance() {
         return new SettingFragment();
@@ -158,7 +161,10 @@ public class SettingFragment extends BaseFragment implements ConfigListener, Sit
         mBinding.cache.setOnClickListener(this::onCache);
         mBinding.maintenance.setOnClickListener(view -> com.fongmi.android.tv.ui.dialog.MaintenanceDialog.show(requireActivity()));
         mBinding.backup.setOnClickListener(this::onBackup);
-        mBinding.lanSync.setOnClickListener(view -> LanSyncDialog.show(requireActivity(), this::refreshLanSyncText));
+        mBinding.lanSync.setOnClickListener(view -> {
+            dismissLanSyncDialog();
+            mLanSyncDialog = LanSyncDialog.show(requireActivity(), this::refreshLanSyncText);
+        });
         mBinding.player.setOnClickListener(this::onPlayer);
         mBinding.danmaku.setOnClickListener(this::onDanmaku);
         mBinding.restore.setOnClickListener(this::onRestore);
@@ -529,6 +535,19 @@ public class SettingFragment extends BaseFragment implements ConfigListener, Sit
     }
 
     @Override
+    public void onStart() {
+        super.onStart();
+        LanSyncManager.get().addStatusListener(mLanSyncObserver);
+        refreshLanSyncText();
+    }
+
+    @Override
+    public void onStop() {
+        LanSyncManager.get().removeStatusListener(mLanSyncObserver);
+        super.onStop();
+    }
+
+    @Override
     public void onResume() {
         super.onResume();
         refreshLanSyncText();
@@ -541,8 +560,20 @@ public class SettingFragment extends BaseFragment implements ConfigListener, Sit
         refreshLanSyncText();
     }
 
+    private void dismissLanSyncDialog() {
+        androidx.appcompat.app.AlertDialog dialog = mLanSyncDialog;
+        mLanSyncDialog = null;
+        if (dialog != null && dialog.isShowing()) {
+            try {
+                dialog.dismiss();
+            } catch (IllegalArgumentException ignored) {
+            }
+        }
+    }
+
     @Override
     public void onDestroyView() {
+        dismissLanSyncDialog();
         super.onDestroyView();
         EventBus.getDefault().unregister(this);
     }

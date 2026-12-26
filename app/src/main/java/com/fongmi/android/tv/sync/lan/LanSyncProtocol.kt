@@ -335,7 +335,8 @@ object LanSyncProtocol {
         val httpPort: Int = 0,
         val authRequired: Boolean = true,
         val groupHash: String = "",
-        val fromNodeId: String = ""
+        val fromNodeId: String = "",
+        val scheme: String = "http"
     ) {
         init {
             if (magic != DISCOVERY_MAGIC) throw IllegalArgumentException("INVALID_DISCOVERY_MAGIC")
@@ -354,6 +355,7 @@ object LanSyncProtocol {
                     if (name.length > MAX_NAME_LENGTH) throw IllegalArgumentException("INVALID_NAME")
                     if (deviceType.length > MAX_ROLE_LENGTH) throw IllegalArgumentException("INVALID_DEVICE_TYPE")
                     if (httpPort !in 1..65535) throw IllegalArgumentException("INVALID_HTTP_PORT")
+                    if (scheme != "http" && scheme != "https") throw IllegalArgumentException("INVALID_SCHEME")
                 }
                 else -> throw IllegalArgumentException("INVALID_DISCOVERY_TYPE")
             }
@@ -378,6 +380,9 @@ object LanSyncProtocol {
                 addProperty("httpPort", httpPort)
                 addProperty("authRequired", authRequired)
                 addProperty("groupHash", groupHash)
+                if (scheme != "http") {
+                    addProperty("scheme", scheme)
+                }
             }
             else -> throw IllegalArgumentException("INVALID_DISCOVERY_TYPE")
         }
@@ -403,7 +408,8 @@ object LanSyncProtocol {
                 deviceType: String,
                 httpPort: Int,
                 authRequired: Boolean = true,
-                groupHash: String
+                groupHash: String,
+                scheme: String = "http"
             ): DiscoveryPacket = DiscoveryPacket(
                 magic = DISCOVERY_MAGIC,
                 protocol = PROTOCOL,
@@ -414,7 +420,8 @@ object LanSyncProtocol {
                 deviceType = deviceType,
                 httpPort = httpPort,
                 authRequired = authRequired,
-                groupHash = groupHash
+                groupHash = groupHash,
+                scheme = scheme
             )
 
             fun fromJson(obj: JsonObject): DiscoveryPacket {
@@ -447,7 +454,12 @@ object LanSyncProtocol {
                         deviceType = LanSyncJson.requireString(obj.get("deviceType"), "INVALID_DEVICE_TYPE"),
                         httpPort = LanSyncJson.requireExactIntInRange(obj.get("httpPort"), 1, 65535, "INVALID_HTTP_PORT"),
                         authRequired = LanSyncJson.requireBoolean(obj.get("authRequired"), "INVALID_AUTH_REQUIRED"),
-                        groupHash = LanSyncJson.requireString(obj.get("groupHash"), "INVALID_GROUP_HASH")
+                        groupHash = LanSyncJson.requireString(obj.get("groupHash"), "INVALID_GROUP_HASH"),
+                        scheme = if (obj.has("scheme")) {
+                            LanSyncJson.requireString(obj.get("scheme"), "INVALID_SCHEME")
+                        } else {
+                            "http"
+                        }
                     )
                     else -> throw IllegalArgumentException("INVALID_DISCOVERY_TYPE")
                 }
